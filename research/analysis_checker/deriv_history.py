@@ -32,6 +32,9 @@ def request(symbol: str, granularity: int, end, count: int = PAGE) -> dict:
             "granularity": granularity, "style": "candles"}
 
 
+PROGRESS: Optional[Callable[[int, int], None]] = None    # called with (candles so far, pages done)
+
+
 async def collect(fetch_page: Callable[[object], Awaitable[List[dict]]], pages: int,
                   count: int = PAGE) -> List[dict]:
     """Walk backwards in time one page at a time. fetch_page(end) returns candle dicts,
@@ -39,12 +42,14 @@ async def collect(fetch_page: Callable[[object], Awaitable[List[dict]]], pages: 
     out: Dict[int, dict] = {}
     end: object = "latest"
     prev_earliest = None
-    for _ in range(pages):
+    for page_no in range(pages):
         candles = await fetch_page(end)
         if not candles:
             break
         for c in candles:
             out[int(c["epoch"])] = c
+        if PROGRESS:
+            PROGRESS(len(out), page_no + 1)
         earliest = int(candles[0]["epoch"])
         if prev_earliest is not None and earliest >= prev_earliest:
             break          # no older data came back

@@ -281,8 +281,10 @@ def replay(rows: List[Dict], pages_cap: int = 300, fetcher=None, cache_dir: str 
     for sym, sigs in sorted(by_sym.items()):
         span_min = (now - sigs[0]["epoch"]) / 60
         pages = int(min(pages_cap, max(2, math.ceil(span_min * (5 / 7 if sym.startswith("frx") else 1) / BARS_PER_PAGE) + 1)))
+        progress(f"{sym}: downloading up to {pages} pages of 1 minute candles ({len(sigs)} signals)")
+        deriv_history.PROGRESS = lambda n, pg, sym=sym: progress(f"    {sym}: page {pg}, {n} candles") if pg % 10 == 0 else None
         try:
-            d, note = minute_candles(sym, pages, cache_dir, fetcher, max_age=900)
+            d, note = minute_candles(sym, pages, cache_dir, fetcher, max_age=7 * 86400)
         except Exception as e:
             notes.append(f"{sym}: no candles ({e})")
             continue
@@ -327,7 +329,7 @@ def replay(rows: List[Dict], pages_cap: int = 300, fetcher=None, cache_dir: str 
                             "thirds_bps": [x * 1e4 for x in thirds(played["net"], played["epoch"])],
                             "kinds": [float((played["kind"] == k).mean()) for k in (1, 0, 2)],
                             "sl_pct": sl, "tp_pct": tp, "hold": hold})
-            progress(f"  {sym} {results[-1]['side']}: {n} signals")
+            progress(f"  {sym} {results[-1]['side']}: {n} signals replayed")
     big = [r for r in results if r["n"] >= MIN_SIGNALS]       # only groups big enough to judge count toward the correction
     flags = dict(zip(map(id, big), benjamini_hochberg([r["p"] for r in big]))) if big else {}
     for r in results:
@@ -432,7 +434,8 @@ def main(argv=None) -> None:
         if not rows:
             sys.exit("No usable signals in that CSV.")
         print(f"{len(rows)} signals from {len({to_deriv(r['symbol']) for r in rows})} symbols. Downloading candles...")
-        res = replay(rows, pages_cap=int(os.environ.get("TIMI_MAX_PAGES", "300")))
+        res = replay(rows, pages_cap=int(os.environ.get("TIMI_MAX_PAGES", "300")),
+                     progress=lambda m: print(m, flush=True))
         save_status(res)
         print(format_replay(res))
     else:
