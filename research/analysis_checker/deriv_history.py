@@ -32,6 +32,10 @@ def request(symbol: str, granularity: int, end, count: int = PAGE) -> dict:
             "granularity": granularity, "style": "candles"}
 
 
+PAGE_DELAY = 0.4          # seconds between history requests, Deriv rate limits the expensive ones
+RATE_WAIT = 30            # seconds to wait when the limit is hit
+RATE_RETRIES = 8
+PROGRESS_NOTE: Optional[Callable[[str], None]] = None
 PROGRESS: Optional[Callable[[int, int], None]] = None    # called with (candles so far, pages done)
 
 
@@ -68,13 +72,24 @@ async def _fetch_one(url: str, symbol: str, granularity: int, pages: int) -> Lis
     import websockets  # imported late so the rest of the package works without it
     async with websockets.connect(url, ping_interval=None, open_timeout=20) as ws:
         async def fetch_page(end):
-            await ws.send(json.dumps(request(symbol, granularity, end)))
+            tries = 0
             while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=25))
-                if "error" in msg:
-                    raise RuntimeError(msg["error"].get("message", "Deriv error"))
+                await asyncio.sleep(PAGE_DELAY)
+                await ws.send(json.dumps(request(symbol, granularity, end)))
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=25))
+                    if "error" in msg or "candles" in msg:
+                        break
                 if "candles" in msg:
                     return msg["candles"]
+                text = msg["error"].get("message", "Deriv error")
+                if "rate limit" in text.lower() and tries < RATE_RETRIES:
+                    tries += 1
+                    if PROGRESS_NOTE:
+                        PROGRESS_NOTE(f"rate limit hit, waiting {RATE_WAIT}s (retry {tries}/{RATE_RETRIES})")
+                    await asyncio.sleep(RATE_WAIT)
+                    continue
+                raise RuntimeError(text)
         return await collect(fetch_page, pages)
 
 

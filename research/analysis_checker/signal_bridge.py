@@ -282,6 +282,7 @@ def replay(rows: List[Dict], pages_cap: int = 300, fetcher=None, cache_dir: str 
         span_min = (now - sigs[0]["epoch"]) / 60
         pages = int(min(pages_cap, max(2, math.ceil(span_min * (5 / 7 if sym.startswith("frx") else 1) / BARS_PER_PAGE) + 1)))
         progress(f"{sym}: downloading up to {pages} pages of 1 minute candles ({len(sigs)} signals)")
+        deriv_history.PROGRESS_NOTE = lambda m, sym=sym: progress(f"    {sym}: {m}")
         deriv_history.PROGRESS = lambda n, pg, sym=sym: progress(f"    {sym}: page {pg}, {n} candles") if pg % 10 == 0 else None
         try:
             d, note = minute_candles(sym, pages, cache_dir, fetcher, max_age=7 * 86400)
