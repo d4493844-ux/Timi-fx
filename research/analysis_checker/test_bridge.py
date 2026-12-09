@@ -56,7 +56,8 @@ class Bridge(unittest.TestCase):
         res = sb.replay(rows, fetcher=lambda s, p: d, cache_dir=tempfile.mkdtemp(), progress=lambda *_: None)
         self.assertEqual(len(res["groups"]), 1)
         g = res["groups"][0]
-        self.assertEqual(g["n"], 300)
+        self.assertGreater(g["n"], 200)                    # overlapping signals are dropped
+        self.assertLessEqual(g["n"], 300)
         self.assertNotEqual(g["verdict"], "CLEARED")      # entries chosen at random cannot beat random entries
         self.assertIn("SIGNAL REPLAY", sb.format_replay(res))
 
@@ -86,6 +87,27 @@ class Bridge(unittest.TestCase):
         res = sb.replay(rows, fetcher=lambda s, p: d, cache_dir=tempfile.mkdtemp(), progress=lambda *_: None)
         self.assertEqual(res["groups"], [])
         self.assertTrue(res["notes"])
+
+    def test_null_stop_target_hold_only_and_overlap(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "s.csv")
+            with open(p, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["created_at", "symbol", "action", "confidence", "sl_pct", "tp_pct", "optimal_hold_mins"])
+                w.writerow(["2026-04-19 03:23:26.237261+00", "BOOM1000", "BUY", 85, "null", "null", 5])
+                w.writerow(["2026-04-19 03:24:26.237261+00", "BOOM1000", "BUY", 85, "null", "null", 5])
+            rows = sb.load_signals_csv(p)
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[0]["sl_pct"])
+        d = minute_data()
+        ep = d["epoch"]
+        rows = [{"epoch": float(ep[i]), "symbol": "BOOM1000", "side": 1, "sl_pct": None, "tp_pct": None, "hold": 5}
+                for i in range(1000, 1000 + 2 * 150, 2)]          # every 2 minutes: overlapping
+        res = sb.replay(rows, fetcher=lambda s, p: d, cache_dir=tempfile.mkdtemp(), progress=lambda *_: None)
+        g = res["groups"][0]
+        self.assertLess(g["n"], 75)
+        self.assertGreater(g["dropped_overlap"], 0)
+        self.assertIn("hold-only", sb.format_replay(res))
 
     def test_bh(self):
         self.assertEqual(sb.benjamini_hochberg([0.001, 0.2, 0.9]), [True, False, False])

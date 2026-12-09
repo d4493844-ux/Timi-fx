@@ -124,20 +124,31 @@ def load_signals_csv(path: str) -> List[Dict]:
                 dt = datetime.datetime.fromisoformat(ts)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=datetime.timezone.utc)
-                sl, tp = float(r[pick["sl_pct"]]), float(r[pick["tp_pct"]])
+                sl, tp = _opt_float(r[pick["sl_pct"]]), _opt_float(r[pick["tp_pct"]])
                 act = r[pick["action"]].strip().upper()
-                if act not in ("BUY", "SELL") or sl <= 0 or tp <= 0:
+                if act not in ("BUY", "SELL") or (sl is not None and sl <= 0) or (tp is not None and tp <= 0):
                     continue
+                if sl is None or tp is None:       # no stop or target recorded: judge the direction over the hold time
+                    sl = tp = None
                 rows.append({"epoch": dt.timestamp(), "symbol": r[pick["symbol"]].strip(),
                              "side": 1 if act == "BUY" else -1, "sl_pct": sl, "tp_pct": tp,
                              "hold": max(1, min(MAX_HOLD, int(float(r[pick["hold"]] or 5))))})
             except Exception:
                 continue
-    if rows and float(np.median([r["sl_pct"] for r in rows])) > 0.03:   # file stores percent, the bot stores fractions
+    given = [r["sl_pct"] for r in rows if r["sl_pct"] is not None]
+    if given and float(np.median(given)) > 0.03:   # file stores percent, the bot stores fractions
         for r in rows:
-            r["sl_pct"], r["tp_pct"] = r["sl_pct"] / 100, r["tp_pct"] / 100
+            if r["sl_pct"] is not None:
+                r["sl_pct"], r["tp_pct"] = r["sl_pct"] / 100, r["tp_pct"] / 100
     rows.sort(key=lambda x: x["epoch"])
     return rows
+
+
+def _opt_float(v):
+    v = (v or "").strip().lower()
+    if v in ("", "null", "none", "nan"):
+        return None
+    return float(v)
 
 
 def rows_iter(rd):
@@ -170,8 +181,13 @@ def minute_candles(deriv_symbol: str, pages: int, cache_dir: str = DATA_DIR, fet
 
 # ---------------------------------------------------------------- statistics
 
-def _stop_d(sl_pct: float, price: float) -> float:
-    return sl_pct * price
+def _stop_d(sl_pct, price: float) -> float:
+    """Distance in price. None means no stop: a distance that is never reached."""
+    return 1e9 * price if sl_pct is None else sl_pct * price
+
+
+def _tp_d(tp_pct, price: float) -> float:
+    return 0.0 if tp_pct is None else tp_pct * price     # 0 means no target
 
 
 def random_pool(d, side: int, sl_pct: float, tp_pct: float, hold: int, cost_frac: float,
@@ -186,7 +202,7 @@ def random_pool(d, side: int, sl_pct: float, tp_pct: float, hold: int, cost_frac
     if len(starts) > max_starts:
         starts = np.sort(rng.choice(starts, max_starts, replace=False))
     ref = float(np.mean(d["close"]))
-    r = engine.simulate(d, starts, side, _stop_d(sl_pct, ref), _stop_d(tp_pct, ref), hold, cost_frac * ref)
+    r = engine.simulate(d, starts, side, _stop_d(sl_pct, ref), _tp_d(tp_pct, ref), hold, cost_frac * ref)
     return {"net": r["net"] / r["entry"], "kind": r["kind"], "gross": r["gross"] / r["entry"]}
 
 
@@ -201,7 +217,7 @@ def play_signals(d, sigs: List[Dict], cost_fn) -> Dict[str, np.ndarray]:
             continue
         entry = float(d["open"][i + 1])
         r = engine.simulate(d, np.array([i]), s["side"], _stop_d(s["sl_pct"], entry),
-                            _stop_d(s["tp_pct"], entry), k, cost_fn(entry) * entry)
+                            _tp_d(s["tp_pct"], entry), k, cost_fn(entry) * entry)
         nets.append(float(r["net"][0] / entry))
         kinds.append(int(r["kind"][0]))
         times.append(s["epoch"])
@@ -254,7 +270,7 @@ def group_verdict(n: int, mean: float, p: float, parts: List[float], bh_ok: bool
 
 # ---------------------------------------------------------------- replay
 
-def replay(rows: List[Dict], pages_cap: int = 60, fetcher=None, cache_dir: str = DATA_DIR,
+def replay(rows: List[Dict], pages_cap: int = 120, fetcher=None, cache_dir: str = DATA_DIR,
            progress=print) -> Dict:
     """Groups signals by symbol and side, replays each group, returns the results."""
     by_sym: Dict[str, List[Dict]] = {}
@@ -264,8 +280,7 @@ def replay(rows: List[Dict], pages_cap: int = 60, fetcher=None, cache_dir: str =
     now = time.time()
     for sym, sigs in sorted(by_sym.items()):
         span_min = (now - sigs[0]["epoch"]) / 60
-        per_page = BARS_PER_PAGE if sym.startswith("frx") else 5000
-        pages = int(min(pages_cap, max(2, math.ceil(span_min * (5 / 7 if sym.startswith("frx") else 1) / per_page) + 1)))
+        pages = int(min(pages_cap, max(2, math.ceil(span_min * (5 / 7 if sym.startswith("frx") else 1) / BARS_PER_PAGE) + 1)))
         try:
             d, note = minute_candles(sym, pages, cache_dir, fetcher, max_age=900)
         except Exception as e:
@@ -275,7 +290,13 @@ def replay(rows: List[Dict], pages_cap: int = 60, fetcher=None, cache_dir: str =
             notes.append(f"{sym}: {note}")
         covered_from = float(d["epoch"][0])
         for side in (1, -1):
-            g = [s for s in sigs if s["side"] == side]
+            g_all = [s for s in sigs if s["side"] == side]
+            g, last_end = [], -1.0
+            for s in g_all:                    # one trade at a time: skip signals fired inside the previous one's hold time
+                if s["epoch"] >= last_end:
+                    g.append(s)
+                    last_end = s["epoch"] + s["hold"] * 60
+            dropped = len(g_all) - len(g)
             if not g:
                 continue
             played = play_signals(d, g, lambda px, sym=sym: cost_fraction(sym, px))
@@ -286,7 +307,10 @@ def replay(rows: List[Dict], pages_cap: int = 60, fetcher=None, cache_dir: str =
                              f"(history starts {time.strftime('%Y-%m-%d', time.gmtime(covered_from))}).")
                 continue
             # random entries use the median geometry of the group
-            sl, tp = float(np.median([s["sl_pct"] for s in g])), float(np.median([s["tp_pct"] for s in g]))
+            if any(s["sl_pct"] is None for s in g):
+                sl = tp = None
+            else:
+                sl, tp = float(np.median([s["sl_pct"] for s in g])), float(np.median([s["tp_pct"] for s in g]))
             hold = int(np.median([s["hold"] for s in g]))
             try:
                 pool = random_pool(d, side, sl, tp, hold, cost_fraction(sym, float(np.mean(d["close"]))))
@@ -295,6 +319,7 @@ def replay(rows: List[Dict], pages_cap: int = 60, fetcher=None, cache_dir: str =
             except ValueError:
                 p, rand_mean = 1.0, float("nan")
             results.append({"symbol": sym, "side": "BUY" if side > 0 else "SELL", "n": n, "skipped": skipped,
+                            "dropped_overlap": dropped,
                             "win": float((played["net"] > 0).mean()),
                             "exp_bps": float(played["net"].mean() * 1e4),
                             "rand_bps": rand_mean * 1e4, "p": p,
@@ -334,6 +359,8 @@ def format_replay(res: Dict) -> str:
     for x in g:
         lines.append(f"{x['symbol']:<11}{x['side']:<5}{x['n']:>7}  {x['win']*100:4.0f}  {x['exp_bps']:7.1f}  "
                      f"{x['rand_bps']:9.1f}  {x['p']:.3f}  {x['verdict']}")
+    if any(x["sl_pct"] is None for x in g):
+        lines += ["", "Groups with no recorded stop or target were judged hold-only: enter at the signal, exit after the hold time."]
     lines += ["", "bps = hundredths of a percent per trade after spread. 'random bps' is what random entries with the",
               "same stop, target and hold would average. A group is CLEARED only with 100 or more signals, a positive",
               "average, p at most 0.05 after correcting for the number of groups, and profit in 2 of 3 time thirds."]
@@ -403,7 +430,7 @@ def main(argv=None) -> None:
         if not rows:
             sys.exit("No usable signals in that CSV.")
         print(f"{len(rows)} signals from {len({to_deriv(r['symbol']) for r in rows})} symbols. Downloading candles...")
-        res = replay(rows)
+        res = replay(rows, pages_cap=int(os.environ.get("TIMI_MAX_PAGES", "120")))
         save_status(res)
         print(format_replay(res))
     else:
