@@ -1068,6 +1068,10 @@ function buildFeatures(candles1m: any[], candles5m: any[]): number[] {
 // ─────────────────────────────────────────────
 let HMM_MODEL: any = null;
 let SPECIALIST_MODELS: Record<string, any> = {};
+// EGRESS FIX: parsed ML models are kept in memory between warm invocations and
+// only re-downloaded when a model's trained_at changes. Before this, every run
+// downloaded every model_json (the largest payload in the database).
+const ML_MODEL_CACHE: Record<string, { trained_at: string | null; model: any }> = {};
 
 async function loadSpecialistModels(supabase: any): Promise<void> {
   if (Object.keys(SPECIALIST_MODELS).length > 0) return;
@@ -6181,18 +6185,34 @@ async function handleRequest(req: Request): Promise<Response> {
   await updateOpenTradeResults(supabase, token);
 
   // Load ML models
-  const { data: mlRows } = await supabase.from("ml_models").select("symbol, model_json, win_rate");
-  const ML_MODELS: Record<string, any> = {};
-  for (const row of (mlRows || [])) {
-    try {
-      const mj = typeof row.model_json === "string" ? JSON.parse(row.model_json) : row.model_json;
-      if (mj?.main_trees && mj?.meta_trees) {
-        ML_MODELS[row.symbol] = mj;
-        console.log(`✅ ${row.symbol}: ${mj.main_trees.length} main + ${mj.meta_trees.length} meta trees`);
-      }
-    } catch(e) { console.log(`❌ ${row.symbol}: parse error ${e}`); }
+  // Step 1: tiny metadata query (no model_json). Step 2: download model_json only
+  // for symbols that are new or whose trained_at changed since they were cached.
+  const { data: mlMeta } = await supabase.from("ml_models").select("symbol, trained_at");
+  const mlStale: string[] = [];
+  for (const m of (mlMeta || [])) {
+    const c = ML_MODEL_CACHE[m.symbol];
+    // a null trained_at is always treated as stale, which keeps the old behaviour
+    if (!c || !m.trained_at || c.trained_at !== m.trained_at) mlStale.push(m.symbol);
   }
-  console.log(`🧠 ML models: ${Object.keys(ML_MODELS).join(", ")}`);
+  if (mlStale.length > 0) {
+    const { data: mlRows } = await supabase.from("ml_models")
+      .select("symbol, model_json, trained_at").in("symbol", mlStale);
+    for (const sym of mlStale) delete ML_MODEL_CACHE[sym]; // a model that fails to load is dropped, as before
+    for (const row of (mlRows || [])) {
+      try {
+        const mj = typeof row.model_json === "string" ? JSON.parse(row.model_json) : row.model_json;
+        if (mj?.main_trees && mj?.meta_trees) {
+          ML_MODEL_CACHE[row.symbol] = { trained_at: row.trained_at ?? null, model: mj };
+          console.log(`✅ ${row.symbol}: ${mj.main_trees.length} main + ${mj.meta_trees.length} meta trees (loaded)`);
+        }
+      } catch(e) { console.log(`❌ ${row.symbol}: parse error ${e}`); }
+    }
+  }
+  const ML_MODELS: Record<string, any> = {};
+  for (const m of (mlMeta || [])) {
+    if (ML_MODEL_CACHE[m.symbol]) ML_MODELS[m.symbol] = ML_MODEL_CACHE[m.symbol].model;
+  }
+  console.log(`🧠 ML models: ${Object.keys(ML_MODELS).join(", ")} (${mlStale.length} refreshed this run)`);
 
   const mlSymbols  = Object.keys(ML_MODELS);
   // ── Gold & Symbol Protection ─────────────────────────────────
