@@ -220,9 +220,9 @@ class DerivHistory(unittest.TestCase):
             lo = max(0, hi - 5000)
             return data[lo:hi]
         out = asyncio.run(deriv_history.collect(fetch_page, pages=6))
-        self.assertEqual(len(out), total)                   # stopped when the page came back short
+        self.assertEqual(len(out), total)                   # kept paging until nothing older came back
         self.assertEqual(ends[0], "latest")
-        self.assertEqual(len(ends), 3)
+        self.assertEqual(len(ends), 4)
         self.assertTrue(all(out[i]["epoch"] < out[i + 1]["epoch"] for i in range(len(out) - 1)))
 
     def test_cache_used_then_stale_fallback(self):

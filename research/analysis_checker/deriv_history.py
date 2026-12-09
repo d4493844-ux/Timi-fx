@@ -38,6 +38,7 @@ async def collect(fetch_page: Callable[[object], Awaitable[List[dict]]], pages: 
     oldest first. Stops early when a page comes back short or empty."""
     out: Dict[int, dict] = {}
     end: object = "latest"
+    prev_earliest = None
     for _ in range(pages):
         candles = await fetch_page(end)
         if not candles:
@@ -45,8 +46,9 @@ async def collect(fetch_page: Callable[[object], Awaitable[List[dict]]], pages: 
         for c in candles:
             out[int(c["epoch"])] = c
         earliest = int(candles[0]["epoch"])
-        if len(candles) < count - 5:
-            break
+        if prev_earliest is not None and earliest >= prev_earliest:
+            break          # no older data came back
+        prev_earliest = earliest
         end = earliest - 1
     return [out[k] for k in sorted(out)]
 
