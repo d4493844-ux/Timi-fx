@@ -1,0 +1,17 @@
+PAIR:   EURUSD
+TIMEFRAME:          (15M, 1H, 4H or 1D)
+SIDE:               BUY 
+ENTRY:              1.1467
+STOP:                 1.1567
+TARGET:
+VALID_FOR:          an hour
+
+TREND:              EMA
+MOMENTUM:           (RSI)
+STRUCTURE:          (breakout of n-bar high, breakout of n-bar low, pullback to EMA(n), range edge, or NONE)
+VOLATILITY:         (ATR(14) expanding, ATR(14) contracting, or NONE)
+
+EVENT:              (free text)
+OTHER:              (free text)
+CONFIDENCE:         (1 to 5)
+INVALIDATED_IF:     (free text)
