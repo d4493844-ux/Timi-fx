@@ -107,6 +107,7 @@ class Bridge(unittest.TestCase):
         g = res["groups"][0]
         self.assertLess(g["n"], 75)
         self.assertGreater(g["dropped_overlap"], 0)
+        self.assertEqual(g["mode"], "hold")
         self.assertIn("hold-only", sb.format_replay(res))
 
     def test_bh(self):

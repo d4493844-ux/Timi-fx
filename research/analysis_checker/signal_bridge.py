@@ -270,7 +270,7 @@ def group_verdict(n: int, mean: float, p: float, parts: List[float], bh_ok: bool
 
 # ---------------------------------------------------------------- replay
 
-def replay(rows: List[Dict], pages_cap: int = 120, fetcher=None, cache_dir: str = DATA_DIR,
+def replay(rows: List[Dict], pages_cap: int = 300, fetcher=None, cache_dir: str = DATA_DIR,
            progress=print) -> Dict:
     """Groups signals by symbol and side, replays each group, returns the results."""
     by_sym: Dict[str, List[Dict]] = {}
@@ -289,8 +289,8 @@ def replay(rows: List[Dict], pages_cap: int = 120, fetcher=None, cache_dir: str 
         if note:
             notes.append(f"{sym}: {note}")
         covered_from = float(d["epoch"][0])
-        for side in (1, -1):
-            g_all = [s for s in sigs if s["side"] == side]
+        for side, has_stop in ((1, True), (1, False), (-1, True), (-1, False)):
+            g_all = [s for s in sigs if s["side"] == side and (s["sl_pct"] is not None) == has_stop]
             g, last_end = [], -1.0
             for s in g_all:                    # one trade at a time: skip signals fired inside the previous one's hold time
                 if s["epoch"] >= last_end:
@@ -318,7 +318,8 @@ def replay(rows: List[Dict], pages_cap: int = 120, fetcher=None, cache_dir: str 
                 rand_mean = float(pool["net"].mean())
             except ValueError:
                 p, rand_mean = 1.0, float("nan")
-            results.append({"symbol": sym, "side": "BUY" if side > 0 else "SELL", "n": n, "skipped": skipped,
+            results.append({"symbol": sym, "side": "BUY" if side > 0 else "SELL", "mode": "stop" if has_stop else "hold",
+                            "n": n, "skipped": skipped,
                             "dropped_overlap": dropped,
                             "win": float((played["net"] > 0).mean()),
                             "exp_bps": float(played["net"].mean() * 1e4),
@@ -327,10 +328,11 @@ def replay(rows: List[Dict], pages_cap: int = 120, fetcher=None, cache_dir: str 
                             "kinds": [float((played["kind"] == k).mean()) for k in (1, 0, 2)],
                             "sl_pct": sl, "tp_pct": tp, "hold": hold})
             progress(f"  {sym} {results[-1]['side']}: {n} signals")
-    flags = benjamini_hochberg([r["p"] for r in results]) if results else []
-    for r, ok in zip(results, flags):
-        r["bh"] = ok
-        r["verdict"] = group_verdict(r["n"], r["exp_bps"], r["p"], r["thirds_bps"], ok)
+    big = [r for r in results if r["n"] >= MIN_SIGNALS]       # only groups big enough to judge count toward the correction
+    flags = dict(zip(map(id, big), benjamini_hochberg([r["p"] for r in big]))) if big else {}
+    for r in results:
+        r["bh"] = flags.get(id(r), False)
+        r["verdict"] = group_verdict(r["n"], r["exp_bps"], r["p"], r["thirds_bps"], r["bh"])
     results.sort(key=lambda r: r["p"])
     return {"made": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "groups": results, "notes": notes}
 
@@ -355,12 +357,12 @@ def format_replay(res: Dict) -> str:
     cleared = [x for x in g if x["verdict"] == "CLEARED"]
     lines.append(f"CLEARED: {len(cleared)}   (the rest are NOT CLEARED)")
     lines.append("")
-    lines.append("symbol side  signals  win%  exp bps  random bps  p      verdict")
+    lines.append("symbol      side  signals  win%  exp bps  random bps  p      verdict")
     for x in g:
-        lines.append(f"{x['symbol']:<11}{x['side']:<5}{x['n']:>7}  {x['win']*100:4.0f}  {x['exp_bps']:7.1f}  "
+        lines.append(f"{x['symbol'] + ('*' if x.get('mode') == 'hold' else ''):<12}{x['side']:<5}{x['n']:>7}  {x['win']*100:4.0f}  {x['exp_bps']:7.1f}  "
                      f"{x['rand_bps']:9.1f}  {x['p']:.3f}  {x['verdict']}")
-    if any(x["sl_pct"] is None for x in g):
-        lines += ["", "Groups with no recorded stop or target were judged hold-only: enter at the signal, exit after the hold time."]
+    if any(x.get("mode") == "hold" for x in g):
+        lines += ["", "* = no stop or target was recorded for these signals: judged hold-only (enter at the signal, exit after the hold time)."]
     lines += ["", "bps = hundredths of a percent per trade after spread. 'random bps' is what random entries with the",
               "same stop, target and hold would average. A group is CLEARED only with 100 or more signals, a positive",
               "average, p at most 0.05 after correcting for the number of groups, and profit in 2 of 3 time thirds."]
@@ -395,7 +397,7 @@ def check_signal(sig: Dict, d=None, status: Optional[Dict] = None, pages: int = 
     rec = None
     if status:
         for x in status.get("groups", []):
-            if x["symbol"] == sym and x["side"] == side_word:
+            if x["symbol"] == sym and x["side"] == side_word and (rec is None or x.get("mode") == "stop"):
                 rec = x
     if rec:
         lines += [f"Saved record of this bot's {sym} {side_word} signals ({status['made']}):",
@@ -430,7 +432,7 @@ def main(argv=None) -> None:
         if not rows:
             sys.exit("No usable signals in that CSV.")
         print(f"{len(rows)} signals from {len({to_deriv(r['symbol']) for r in rows})} symbols. Downloading candles...")
-        res = replay(rows, pages_cap=int(os.environ.get("TIMI_MAX_PAGES", "120")))
+        res = replay(rows, pages_cap=int(os.environ.get("TIMI_MAX_PAGES", "300")))
         save_status(res)
         print(format_replay(res))
     else:
