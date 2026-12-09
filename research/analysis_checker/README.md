@@ -47,3 +47,21 @@ The bot uses no Supabase.
 ## Tests
 
     python3 research/analysis_checker/test_checker.py
+
+## Signal bridge (bot signals into the checker)
+
+The bot's signals have no indicator conditions, only symbol, action, stop and target percent, and hold minutes.
+`signal_bridge.py` tests exactly that.
+
+1. Export past signals: in the Supabase SQL editor run
+   `select created_at, symbol, action, confidence, sl_pct, tp_pct, optimal_hold_mins from mt5_signals order by created_at;`
+   and download the CSV.
+2. `python3 research/analysis_checker/signal_bridge.py replay signals.csv` replays every signal on 1 minute Deriv
+   candles and saves the record per symbol and side (data/replay_status.json).
+3. A new signal is checked with `signal_bridge.py text "<the Telegram message>"`, or just forward it to the checker
+   bot. Add the bot as admin of the signals channel and it checks every signal by itself and sends the verdict to
+   your allowed chat.
+
+CLEARED needs 100 or more replayed signals, a positive average after spread, beating random entries with the same
+stop, target and hold (p at most 0.05 after Benjamini-Hochberg across all groups), and profit in 2 of 3 time thirds.
+Everything else is NOT CLEARED.

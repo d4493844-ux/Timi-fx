@@ -19,7 +19,7 @@ from typing import Callable, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from analysis_checker import check  # noqa: E402
+from analysis_checker import check, signal_bridge  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE_BLOCK = """PAIR:
@@ -41,6 +41,9 @@ CONFIDENCE:
 INVALIDATED_IF:"""
 HELP = ("I test a trade idea against past candles.\n\n"
         "/template  sends the blank form\n/id  shows your chat id\n\n"
+        "Forward or paste a TIMI SIGNAL message and I check its stop, target and hold time against past candles "
+        "and the saved replay record. Add this bot as admin of the signals channel and it checks every signal "
+        "by itself.\n\n"
         "Fill the form in and send it back. I will tell you how that setup did in history "
         "against random entries, and what I think of the pair myself.")
 
@@ -66,7 +69,8 @@ def chunks(text: str, limit: int = 3900) -> List[str]:
     return out + [cur.rstrip("\n")]
 
 
-def handle(text: str, chat_id: int, allowed: set, run_check: Callable[[str], str]) -> List[str]:
+def handle(text: str, chat_id: int, allowed: set, run_check: Callable[[str], str],
+           run_signal: Optional[Callable[[str], Optional[str]]] = None) -> List[str]:
     """Pure function: message in, list of replies out. Easy to test."""
     t = (text or "").strip()
     low = t.lower()
@@ -78,6 +82,13 @@ def handle(text: str, chat_id: int, allowed: set, run_check: Callable[[str], str
         return [HELP]
     if low.startswith("/template"):
         return [TEMPLATE_BLOCK]
+    run_signal = run_signal or signal_bridge.check_message
+    if "timi signal" in low:
+        try:
+            out = run_signal(t)
+        except Exception as e:
+            return [f"Something failed while checking the signal: {e}"]
+        return chunks(out) if out else ["I could not read that signal (needs symbol, action, SL, TP and hold)."]
     if "pair:" in low:
         try:
             return chunks(run_check(t))
@@ -102,6 +113,16 @@ def run(token: str, allowed: set, run_check: Optional[Callable[[str], str]] = No
             continue
         for u in upd.get("result", []):
             offset = u["update_id"] + 1
+            post = u.get("channel_post")
+            if post and "text" in post and "timi signal" in post["text"].lower():
+                # bot is admin of the signals channel: check each signal, send the verdict to the allowed chats
+                for target in sorted(allowed):
+                    for part in handle(post["text"], target, allowed, run_check):
+                        try:
+                            api.call("sendMessage", {"chat_id": target, "text": part})
+                        except Exception as e:
+                            print("send error:", e)
+                continue
             msg = u.get("message") or {}
             chat = (msg.get("chat") or {}).get("id")
             if chat is None or "text" not in msg:
