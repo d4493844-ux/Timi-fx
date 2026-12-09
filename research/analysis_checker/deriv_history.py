@@ -12,7 +12,12 @@ import numpy as np
 
 from .candles import TF_SECONDS, clean, load_ohlc_csv, save_ohlc_csv
 
-URL = "wss://ws.derivws.com/websockets/v3?app_id=1089"
+URLS = [
+    "wss://api.derivws.com/trading/v1/options/ws/public",   # current public endpoint, no login
+    "wss://ws.derivws.com/websockets/v3?app_id=1089",       # older endpoint
+    "wss://ws.binaryws.com/websockets/v3?app_id=1089",
+]
+URL = URLS[0]
 PAGE = 5000
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 MAX_AGE = {"15M": 600, "1H": 1800, "4H": 3600, "1D": 6 * 3600}   # seconds before the cache is refreshed
@@ -52,9 +57,9 @@ def to_arrays(candles: List[dict]) -> Dict[str, np.ndarray]:
     return clean(d)
 
 
-async def _fetch_async(symbol: str, granularity: int, pages: int) -> List[dict]:
+async def _fetch_one(url: str, symbol: str, granularity: int, pages: int) -> List[dict]:
     import websockets  # imported late so the rest of the package works without it
-    async with websockets.connect(URL, ping_interval=None) as ws:
+    async with websockets.connect(url, ping_interval=None, open_timeout=20) as ws:
         async def fetch_page(end):
             await ws.send(json.dumps(request(symbol, granularity, end)))
             while True:
@@ -64,6 +69,17 @@ async def _fetch_async(symbol: str, granularity: int, pages: int) -> List[dict]:
                 if "candles" in msg:
                     return msg["candles"]
         return await collect(fetch_page, pages)
+
+
+async def _fetch_async(symbol: str, granularity: int, pages: int) -> List[dict]:
+    urls = [os.environ["TIMI_DERIV_URL"]] if os.environ.get("TIMI_DERIV_URL") else URLS
+    errors = []
+    for url in urls:
+        try:
+            return await _fetch_one(url, symbol, granularity, pages)
+        except Exception as e:
+            errors.append(f"{url.split('/')[2]}: {e}")
+    raise RuntimeError("; ".join(errors))
 
 
 def fetch_history(pair: str, tf: str, pages: int = 6) -> Dict[str, np.ndarray]:
