@@ -25,7 +25,7 @@ def ticks(n=40000, phi=0.0, seed=1, sigma=2e-5):
 class TickScalp(unittest.TestCase):
     def test_random_walk_not_cleared(self):
         res = ts.run_grid(ticks(), cost_frac=1e-5)
-        self.assertEqual(len(res), 24)
+        self.assertEqual(len(res), 36)
         self.assertEqual(sum(r["verdict"] == "CLEARED" for r in res), 0)
 
     def test_planted_momentum_cleared_then_killed_by_cost(self):

@@ -167,8 +167,12 @@ def run_variant(d, lookback, hold, delay, mode, gate_q, cost_frac, stop_frac=Non
     ok, move, e, x = candidates(t, p, lookback, hold, delay)
     mv = np.abs(move)
     thr = np.quantile(mv[ok & (mv > 0)], gate_q) if gate_q > 0 and np.any(ok & (mv > 0)) else 0.0
-    sig = np.nonzero(ok & (mv > thr) & (mv > 0))[0]
-    side_all = np.sign(move) * (1 if mode == "follow" else -1)
+    if mode in ("short", "long"):
+        sig = np.nonzero(ok)[0]
+        side_all = np.full(len(t), -1.0 if mode == "short" else 1.0)
+    else:
+        sig = np.nonzero(ok & (mv > thr) & (mv > 0))[0]
+        side_all = np.sign(move) * (1 if mode == "follow" else -1)
     chosen = pick_sequential(sig, t, e, x)
     res = {"lookback": lookback, "hold": hold, "delay": delay, "mode": mode, "gate": gate_q, "n": len(chosen)}
     if len(chosen) == 0:
@@ -211,6 +215,8 @@ def run_grid(d, cost_frac, stop_frac=None) -> List[Dict]:
             for mode in ("follow", "fade"):
                 for gate in GATES:
                     out.append(run_variant(d, LOOKBACK, hold, delay, mode, gate, cost_frac, stop_frac))
+            for mode in ("short", "long"):      # fixed direction, no signal: the small-win large-loss shape
+                out.append(run_variant(d, LOOKBACK, hold, delay, mode, 0.0, cost_frac, stop_frac))
     elig = [r for r in out if r["n"] >= MIN_TRADES]
     flags = dict(zip(map(id, elig), signal_bridge.benjamini_hochberg([r["p"] for r in elig]))) if elig else {}
     for r in out:
@@ -235,6 +241,12 @@ def format_grid(symbol: str, d, cost_frac: float, res: List[Dict], stop_frac=Non
         lines += ["", "Payoff shape of the lowest-p variant with enough trades:",
                   f"  average win {pr['avg_win_bps']:+.2f} bps, average loss {pr['avg_loss_bps']:+.2f} bps, worst single trade {pr['worst_bps']:+.1f} bps",
                   f"  longest losing streak {pr['streak']}, deepest drawdown {pr['max_dd_bps']:.0f} bps of summed returns"]
+    for r in res:
+        if r["mode"] in ("short", "long") and r["hold"] == HOLDS[-1] and r["delay"] == 0 and r.get("profile"):
+            pr = r["profile"]
+            lines += ["", f"Always {r['mode']}, hold {r['hold']:.0f}s, no signal: win {pr['win'] * 100:.0f}%, "
+                      f"avg win {pr['avg_win_bps']:+.2f} bps, avg loss {pr['avg_loss_bps']:+.2f} bps, worst {pr['worst_bps']:+.1f} bps, "
+                      f"longest losing streak {pr['streak']}, net per trade {r['exp_bps']:+.2f} bps"]
     lines += ["", "gate 0.6 = only trade the largest 40% of moves. x2cost = average if the spread were doubled.",
               "CLEARED needs 300+ trades, positive after cost, p at most 0.05 after correcting for the variants, profit in",
               "2 of 3 time thirds, and still positive at double the cost. This tests the past on this tick history only."]
