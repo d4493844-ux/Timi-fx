@@ -67,8 +67,10 @@ class TickScalp(unittest.TestCase):
         side = np.sign(move[keep]) 
         loose = ts.trade_returns(d["p"], e[keep], x[keep], side, 0.0, None)
         tight = ts.trade_returns(d["p"], e[keep], x[keep], side, 0.0, 1e-5)
-        self.assertGreaterEqual(tight.min(), loose.min() - 1e-12)
-        self.assertGreaterEqual(tight.min(), -1e-5 - 1e-12)      # a hard stop caps the loss
+        p = np.array([100.0, 100.0, 98.0, 100.0])           # dips 2 percent then recovers
+        e, x, sd = np.array([0]), np.array([3]), np.array([1.0])
+        self.assertAlmostEqual(float(ts.trade_returns(p, e, x, sd, 0.0, None)[0]), 0.0)
+        self.assertAlmostEqual(float(ts.trade_returns(p, e, x, sd, 0.0, 0.01)[0]), -0.02)   # gapped through the 1 percent stop
 
     def test_cache_and_report(self):
         d = ticks(n=5000)

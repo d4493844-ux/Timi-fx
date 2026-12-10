@@ -133,7 +133,7 @@ def trade_returns(p, e, x, side, cost_frac, stop_frac: Optional[float]):
             seg = side[k] * (p[e[k]:x[k] + 1] - entry[k]) / entry[k]
             hit = np.nonzero(seg <= -stop_frac)[0]
             if hit.size:
-                gross[k] = -stop_frac
+                gross[k] = seg[hit[0]]      # filled at the first tick past the stop, so a spike gaps through it
     return gross - cost_frac
 
 
