@@ -21,7 +21,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from analysis_checker import deriv_history, signal_bridge, tick_scalp as ts  # noqa: E402
+from analysis_checker import deriv_history, signal_bridge, tick_scalp as ts, trials  # noqa: E402
 
 SYMBOLS = ["R_10", "R_25", "R_50", "R_75", "R_100",
            "1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V",
@@ -37,7 +37,7 @@ def scan_symbol(sym: str, pages: int, cost_bps: float, stop_bps, loader=None) ->
     loader = loader or ts.load_ticks
     d = loader(sym, pages)
     stop = stop_bps / 1e4 if stop_bps else None
-    free = ts.run_grid(d, 0.0, stop)
+    free = ts.run_grid(d, 0.0, stop, record=False)    # same variants as the paid run: count them once
     paid = ts.run_grid(d, cost_bps / 1e4, stop)
     signal = [r for r in free if r["mode"] in ("follow", "fade") and r["n"] >= ts.MIN_TRADES]
     best = max(signal, key=lambda r: r["exp_bps"] - r["rand_bps"]) if signal else None
@@ -72,7 +72,8 @@ def format_scan(rows: List[Dict], cost_bps: float, stop_bps) -> str:
              "", "symbol     ticks  hours gap  gross edge(bps)  best variant               cleared  fixed-direction shape (5s hold, no cost)"]
     lines += [row_line(r) for r in rows]
     lines += ["", "gross edge = best follow/fade variant minus random entries, before cost. A tradable edge needs it to be larger than the",
-              "cost per trade AND the variant to clear. The assumed cost is a guess for synthetics, not a measured Deriv spread."]
+              "cost per trade AND the variant to clear. The assumed cost is a guess for synthetics, not a measured Deriv spread.",
+              "", trials.line()]
     return "\n".join(lines)
 
 

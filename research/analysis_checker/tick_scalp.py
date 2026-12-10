@@ -29,7 +29,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from analysis_checker import deriv_history, signal_bridge  # noqa: E402
+from analysis_checker import deriv_history, signal_bridge, trials  # noqa: E402
 
 LOOKBACK = 3.0
 HOLDS = (3.0, 5.0)
@@ -208,7 +208,7 @@ def verdict(r: Dict, bh_ok: bool) -> str:
     return "NO BETTER THAN CHANCE"
 
 
-def run_grid(d, cost_frac, stop_frac=None) -> List[Dict]:
+def run_grid(d, cost_frac, stop_frac=None, record=True) -> List[Dict]:
     out = []
     for hold in HOLDS:
         for delay in DELAYS:
@@ -218,7 +218,9 @@ def run_grid(d, cost_frac, stop_frac=None) -> List[Dict]:
             for mode in ("short", "long"):      # fixed direction, no signal: the small-win large-loss shape
                 out.append(run_variant(d, LOOKBACK, hold, delay, mode, 0.0, cost_frac, stop_frac))
     elig = [r for r in out if r["n"] >= MIN_TRADES]
-    flags = dict(zip(map(id, elig), signal_bridge.benjamini_hochberg([r["p"] for r in elig]))) if elig else {}
+    flags = dict(zip(map(id, elig), signal_bridge.benjamini_yekutieli([r["p"] for r in elig]))) if elig else {}
+    if record:
+        trials.record("tick scalp variants", len(out))
     for r in out:
         r["verdict"] = verdict(r, flags.get(id(r), False))
     return sorted(out, key=lambda r: r["p"])
@@ -248,8 +250,9 @@ def format_grid(symbol: str, d, cost_frac: float, res: List[Dict], stop_frac=Non
                       f"avg win {pr['avg_win_bps']:+.2f} bps, avg loss {pr['avg_loss_bps']:+.2f} bps, worst {pr['worst_bps']:+.1f} bps, "
                       f"longest losing streak {pr['streak']}, net per trade {r['exp_bps']:+.2f} bps"]
     lines += ["", "gate 0.6 = only trade the largest 40% of moves. x2cost = average if the spread were doubled.",
-              "CLEARED needs 300+ trades, positive after cost, p at most 0.05 after correcting for the variants, profit in",
-              "2 of 3 time thirds, and still positive at double the cost. This tests the past on this tick history only."]
+              "CLEARED needs 300+ trades, positive after cost, p at most 0.05 after the Benjamini-Yekutieli correction for the variants, profit in",
+              "2 of 3 time thirds, and still positive at double the cost. This tests the past on this tick history only.",
+              "", trials.line()]
     return "\n".join(lines)
 
 

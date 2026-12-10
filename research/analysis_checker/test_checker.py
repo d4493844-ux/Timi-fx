@@ -4,6 +4,8 @@ import sys
 import tempfile
 import unittest
 
+os.environ["TIMI_TRIAL_LOG"] = "off"    # tests must not write to the real trial ledger
+
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

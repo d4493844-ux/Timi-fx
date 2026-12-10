@@ -65,3 +65,10 @@ The bot's signals have no indicator conditions, only symbol, action, stop and ta
 CLEARED needs 100 or more replayed signals, a positive average after spread, beating random entries with the same
 stop, target and hold (p at most 0.05 after Benjamini-Hochberg across all groups), and profit in 2 of 3 time thirds.
 Everything else is NOT CLEARED.
+
+
+## Honesty tools added in v6
+
+- **Benjamini-Yekutieli (BHY) correction** replaces Benjamini-Hochberg in the signal replay, tick scalp and synthetic scan. BHY stays valid when the variants are correlated (nearby holds, delays and symbols are), at the price of being stricter. `benjamini_hochberg` is still in `signal_bridge.py` for comparison.
+- **Lifetime trial ledger** (`trials.py`). Every run adds its variant count to `~/.timi_trials.json` and every report prints the running total and how many passes luck alone would give at p <= 0.05. `python3 research/analysis_checker/trials.py show` lists it, `trials.py add "label" COUNT` records tests done before the ledger existed. `TIMI_TRIAL_LOG=off` disables it.
+- **Trade-order shuffle** (`risk_sim.py`). Reshuffles a set of trade returns thousands of times at your leverage and reports typical and bad-luck drawdown, the chance of losing half the account, and the Kelly leverage (zero when the average trade is not positive). The signal replay now prints this block for its biggest groups at 10x. For your own trades: `python3 research/analysis_checker/risk_sim.py trades_bps.txt --leverage 1,5,10,20,50 --block 5`, one trade per line, net return in basis points of the traded value.

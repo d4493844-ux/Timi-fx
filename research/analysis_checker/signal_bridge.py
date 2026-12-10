@@ -15,8 +15,8 @@ percent of entry, and a hold time in minutes. So the bridge tests exactly that:
   python3 research/analysis_checker/signal_bridge.py text "TIMI SIGNAL ... "
 
 A symbol and side is CLEARED only when ALL are true: at least 100 replayed signals, positive average after
-costs, beats the random entries (p at most 0.05 after correcting for the number of groups tested), and
-profit in at least 2 of 3 time thirds. Everything else is NOT CLEARED. Cleared means "worth small live
+costs, beats the random entries (p at most 0.05 after the Benjamini-Yekutieli correction for the number of
+groups tested), and profit in at least 2 of 3 time thirds. Everything else is NOT CLEARED. Cleared means "worth small live
 testing", not a promise.
 """
 import asyncio
@@ -33,7 +33,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from analysis_checker import candles, deriv_history, engine  # noqa: E402
+from analysis_checker import candles, deriv_history, engine, risk_sim, trials  # noqa: E402
 from analysis_checker.parser import COST_PIPS  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -255,6 +255,26 @@ def benjamini_hochberg(ps: List[float], q: float = 0.10) -> List[bool]:
     return out
 
 
+def benjamini_yekutieli(ps: List[float], q: float = 0.10, extra_m: int = 0) -> List[bool]:
+    """False discovery control that stays valid when the tests are correlated (nearby holds, delays, symbols).
+    Stricter than benjamini_hochberg by the factor 1 + 1/2 + ... + 1/m. extra_m adds that many untested-or-failed
+    earlier trials to m, which is the way to charge a result for everything tried before it."""
+    m = len(ps) + max(0, extra_m)
+    if not ps:
+        return []
+    c = sum(1.0 / i for i in range(1, m + 1))
+    order = sorted(range(len(ps)), key=lambda i: ps[i])
+    cut = -1
+    for rank, i in enumerate(order, 1):
+        if ps[i] <= q * rank / (m * c):
+            cut = rank
+    out = [False] * len(ps)
+    for rank, i in enumerate(order, 1):
+        if rank <= cut:
+            out[i] = True
+    return out
+
+
 def group_verdict(n: int, mean: float, p: float, parts: List[float], bh_ok: bool) -> str:
     if n < MIN_SIGNALS:
         return "TOO FEW SIGNALS"
@@ -329,10 +349,12 @@ def replay(rows: List[Dict], pages_cap: int = 300, fetcher=None, cache_dir: str 
                             "rand_bps": rand_mean * 1e4, "p": p,
                             "thirds_bps": [x * 1e4 for x in thirds(played["net"], played["epoch"])],
                             "kinds": [float((played["kind"] == k).mean()) for k in (1, 0, 2)],
-                            "sl_pct": sl, "tp_pct": tp, "hold": hold})
+                            "sl_pct": sl, "tp_pct": tp, "hold": hold,
+                            "net_bps": [round(float(v) * 1e4, 2) for v in played["net"]]})
             progress(f"  {sym} {results[-1]['side']}: {n} signals replayed")
     big = [r for r in results if r["n"] >= MIN_SIGNALS]       # only groups big enough to judge count toward the correction
-    flags = dict(zip(map(id, big), benjamini_hochberg([r["p"] for r in big]))) if big else {}
+    flags = dict(zip(map(id, big), benjamini_yekutieli([r["p"] for r in big]))) if big else {}
+    trials.record("signal replay groups", len(big))
     for r in results:
         r["bh"] = flags.get(id(r), False)
         r["verdict"] = group_verdict(r["n"], r["exp_bps"], r["p"], r["thirds_bps"], r["bh"])
@@ -368,10 +390,27 @@ def format_replay(res: Dict) -> str:
         lines += ["", "* = no stop or target was recorded for these signals: judged hold-only (enter at the signal, exit after the hold time)."]
     lines += ["", "bps = hundredths of a percent per trade after spread. 'random bps' is what random entries with the",
               "same stop, target and hold would average. A group is CLEARED only with 100 or more signals, a positive",
-              "average, p at most 0.05 after correcting for the number of groups, and profit in 2 of 3 time thirds."]
+              "average, p at most 0.05 after the Benjamini-Yekutieli correction for the number of groups, and profit in 2 of 3 time thirds."]
+    lines += _risk_lines(g)
+    lines += ["", trials.line()]
     if res["notes"]:
         lines += ["", "Notes:"] + ["- " + n for n in res["notes"]]
     return "\n".join(lines)
+
+
+def _risk_lines(groups: List[Dict], leverage: float = 10.0, top: int = 8) -> List[str]:
+    """Trade-order shuffle for the biggest groups at one leverage. Skipped for old saved results without trade returns."""
+    rows = []
+    for x in sorted((x for x in groups if x.get("net_bps") and len(x["net_bps"]) >= MIN_SIGNALS), key=lambda x: -x["n"])[:top]:
+        net = np.array(x["net_bps"]) / 1e4
+        r = risk_sim.simulate(net, leverage, trades=500, sims=1000)
+        rows.append(f"{x['symbol'] + ('*' if x.get('mode') == 'hold' else ''):<12}{x['side']:<5}{x['n']:>7}  {r['median_final']:>8.2f}x  "
+                    f"{r['dd95'] * 100:>9.0f}%  {r['p_ruin'] * 100:>9.1f}%  {risk_sim.kelly_leverage(net):>8.1f}x")
+    if not rows:
+        return []
+    return ["", f"RISK AT {leverage:.0f}x LEVERAGE (same trades, order reshuffled, 500 trades, ruin = lose half from the peak)",
+            "symbol      side  signals  median end  bad drawdown  ruin chance  Kelly lev"] + rows + \
+           ["Kelly lev of 0.0x means the average trade is not positive: no leverage is safe, and the safe bet is nothing."]
 
 
 # ---------------------------------------------------------------- one live signal
