@@ -14,7 +14,7 @@ from .candles import TF_SECONDS
 
 COST_PIPS = {"EURUSD": 1.0, "GBPUSD": 1.2, "USDJPY": 1.2, "AUDUSD": 1.3, "USDCAD": 1.5,
              "USDCHF": 1.5, "NZDUSD": 1.6, "EURGBP": 1.5, "EURJPY": 1.6, "GBPJPY": 2.0,
-             "AUDJPY": 2.0, "XAUUSD": 3.0}
+             "AUDJPY": 2.0, "XAUUSD": 3.0, "XAGUSD": 3.0}
 DEFAULT_COST_PIPS = 2.0
 KEYS = ["PAIR", "TIMEFRAME", "SIDE", "ENTRY", "STOP", "TARGET", "VALID_FOR", "TREND", "MOMENTUM",
         "STRUCTURE", "VOLATILITY", "EVENT", "OTHER", "CONFIDENCE", "INVALIDATED_IF"]

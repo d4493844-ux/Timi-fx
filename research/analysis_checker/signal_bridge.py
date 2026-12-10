@@ -72,7 +72,7 @@ def cost_fraction(deriv_symbol: str, ref_price: float) -> float:
     if deriv_symbol.startswith("frx"):
         pair = deriv_symbol[3:]
         pips = COST_PIPS.get(pair, 2.0)
-        pip = 0.1 if pair.startswith("XA") else (0.01 if "JPY" in pair else 0.0001)
+        pip = 0.1 if pair.startswith("XAU") else (0.01 if (pair.startswith("XAG") or "JPY" in pair) else 0.0001)
         return pips * pip / ref_price
     return DEFAULT_COST_BPS / 1e4
 

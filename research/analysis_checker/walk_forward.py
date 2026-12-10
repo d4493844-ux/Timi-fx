@@ -267,7 +267,7 @@ def format_report(results: List[Dict], gran: int) -> str:
         bad = sum(1 for r in ctrl if r["verdict"] == "FALSE ALARM")
         lines += ["", f"Controls (random walks by design): {bad} false alarm(s) of {len(ctrl)}. Any false alarm means the other results are not trustworthy."]
     lines += ["", "gross/net = average per bar in bps of the unseen bars, before/after spread. 'luck avg' = what the same pick-then-trade",
-              "procedure averages on shuffled-block prices. p = share of shuffled runs that did as well as the real one.",
+              "procedure averages on shuffled prices. p = share of shuffled runs that did as well as the real one.",
               "trades/100 = position changes per 100 bars; each costs half the spread.", "", trials.line()]
     return "\n".join(lines)
 
@@ -288,6 +288,43 @@ def load_bars(symbol: str, gran: int, pages: int, cache_dir: str = DATA_DIR, fet
     return d
 
 
+def load_csv(path: str) -> np.ndarray:
+    """Closing prices, oldest first, from a bar export. Accepts MT5 History Center exports (2020.01.02,00:00,O,H,L,C,V),
+    Stooq or Yahoo style files with a header (Date,Open,High,Low,Close), and this package's own epoch files.
+    Rows are sorted by date, so newest-first files work."""
+    import csv
+    import re
+    date_re = re.compile(r"^\d{4}[-./]\d{2}[-./]\d{2}")
+    rows = []
+    with open(path, newline="") as f:
+        for row in csv.reader(f):
+            if len(row) == 1:
+                row = re.split(r"[;\t ]+", row[0].strip())
+            cells = [x.strip().strip('"<>') for x in row if x.strip()]
+            if len(cells) < 5:
+                continue
+            key, rest = None, cells[1:]
+            if date_re.match(cells[0]):
+                key = cells[0].replace("-", ".").replace("/", ".")
+                if re.match(r"^\d{1,2}:\d{2}", cells[1]):          # MT5 puts the time in its own column
+                    key += " " + cells[1].zfill(5)
+                    rest = cells[2:]
+            elif re.match(r"^\d{9,}$", cells[0]):
+                key = "%015d" % int(cells[0])
+            if key is None:
+                continue
+            try:
+                nums = [float(x) for x in rest[:4]]
+            except ValueError:
+                continue
+            if len(nums) == 4 and nums[3] > 0:
+                rows.append((key, nums[3]))                          # open, high, low, close
+    if len(rows) < 800:
+        raise ValueError(f"only {len(rows)} usable bars in {path}; need at least 800")
+    rows.sort(key=lambda kv: kv[0])
+    return np.array([v for _, v in rows])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
@@ -295,9 +332,23 @@ def main(argv=None):
     ap.add_argument("--gran", type=int, default=3600, help="bar size in seconds: 3600, 14400 or 86400")
     ap.add_argument("--pages", type=int, default=12, help="pages of 5000 bars, newest first")
     ap.add_argument("--sims", type=int, default=1000, help="shuffled-price runs for the p value")
+    ap.add_argument("--csv", default=None, help="test one local bar export instead of downloading (oldest or newest first)")
+    ap.add_argument("--name", default="frxXAUUSD", help="symbol name for the spread assumption when using --csv")
     ap.add_argument("--block", type=int, default=1, help="block length of the shuffled paths; 1 destroys all serial structure")
     a = ap.parse_args(argv)
     deriv_history.PROGRESS = lambda n, pg: print(f"    page {pg}, {n} bars", flush=True) if pg % 4 == 0 else None
+    if a.csv:
+        c = load_csv(a.csv)
+        sym = a.name
+        cost = signal_bridge.cost_fraction(sym, float(np.mean(c)))
+        print(f"{a.csv}: {len(c)} bars, spread {cost * 1e4:.1f} bps round trip; running {a.sims} shuffled-price tests", flush=True)
+        r = evaluate(c[-MAX_BARS:], cost, a.sims, a.block, progress=lambda i, s: print(f"    {i}/{s}", flush=True))
+        trials.record("walk-forward rules", len(rule_names()))
+        r.update({"symbol": sym, "control": False})
+        judge([r])
+        print()
+        print(format_report([r], a.gran))
+        return
     results = []
     todo = [(s.strip(), False) for s in a.symbols.split(",") if s.strip()] + [(s.strip(), True) for s in a.controls.split(",") if s.strip()]
     for sym, control in todo:

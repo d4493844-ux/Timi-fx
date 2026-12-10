@@ -121,5 +121,55 @@ class Procedure(unittest.TestCase):
         self.assertEqual(len(a["close"]), len(b["close"]))
 
 
+class CsvAndCost(unittest.TestCase):
+    def _files(self):
+        import datetime
+        n = 900
+        c = 2000 + np.cumsum(np.random.default_rng(1).normal(0, 5, n))
+        dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n)]
+        d = tempfile.mkdtemp()
+        def w(name, lines):
+            p = os.path.join(d, name)
+            with open(p, "w") as f:
+                f.write("\n".join(lines))
+            return p
+        mt5 = w("mt5.csv", [f"{x.strftime('%Y.%m.%d')},00:00,{v},{v + 1},{v - 1},{v + 0.5},100" for x, v in zip(dates, c)])
+        stooq = w("s.csv", ["Date,Open,High,Low,Close,Volume"] + [f"{x.isoformat()},{v},{v + 1},{v - 1},{v + 0.5},0" for x, v in zip(dates, c)][::-1])
+        epoch = w("e.csv", ["epoch,open,high,low,close"] + [f"{int(1.6e9) + i * 86400},{v},{v + 1},{v - 1},{v + 0.5}" for i, v in enumerate(c)])
+        short = w("short.csv", [f"2020.01.0{i},00:00,1,2,0.5,1.5,1" for i in range(1, 9)])
+        return c, mt5, stooq, epoch, short
+
+    def test_formats_and_order(self):
+        c, mt5, stooq, epoch, short = self._files()
+        for p in (mt5, stooq, epoch):
+            self.assertTrue(np.allclose(wf.load_csv(p), c + 0.5))
+        with self.assertRaises(ValueError):
+            wf.load_csv(short)
+
+    def test_silver_spread_is_not_gold_sized(self):
+        from analysis_checker import signal_bridge as sb
+        silver = sb.cost_fraction("frxXAGUSD", 70.0) * 1e4
+        gold = sb.cost_fraction("frxXAUUSD", 2000.0) * 1e4
+        self.assertLess(silver, 8.0)
+        self.assertGreater(silver, 1.0)
+        self.assertAlmostEqual(gold, 3.0 * 0.1 / 2000.0 * 1e4, places=6)
+
+
+class YahooFile(unittest.TestCase):
+    def test_two_level_columns_come_out_in_ohlc_order(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            self.skipTest("pandas not installed")
+        from analysis_checker import fetch_yahoo
+        idx = pd.date_range("2020-01-01", periods=900, freq="D")
+        c = 2000 + np.cumsum(np.random.default_rng(2).normal(0, 5, 900))
+        cols = pd.MultiIndex.from_tuples([("Close", "GC=F"), ("High", "GC=F"), ("Low", "GC=F"), ("Open", "GC=F"), ("Volume", "GC=F")])
+        df = pd.DataFrame(np.column_stack([c, c + 1, c - 1, c - 0.5, np.zeros(900)]), index=idx, columns=cols)
+        path = os.path.join(tempfile.mkdtemp(), "g.csv")
+        self.assertEqual(fetch_yahoo.to_ohlc_csv(df, path), 900)
+        self.assertTrue(np.allclose(wf.load_csv(path), c))
+
+
 if __name__ == "__main__":
     unittest.main()
