@@ -72,3 +72,12 @@ Everything else is NOT CLEARED.
 - **Benjamini-Yekutieli (BHY) correction** replaces Benjamini-Hochberg in the signal replay, tick scalp and synthetic scan. BHY stays valid when the variants are correlated (nearby holds, delays and symbols are), at the price of being stricter. `benjamini_hochberg` is still in `signal_bridge.py` for comparison.
 - **Lifetime trial ledger** (`trials.py`). Every run adds its variant count to `~/.timi_trials.json` and every report prints the running total and how many passes luck alone would give at p <= 0.05. `python3 research/analysis_checker/trials.py show` lists it, `trials.py add "label" COUNT` records tests done before the ledger existed. `TIMI_TRIAL_LOG=off` disables it.
 - **Trade-order shuffle** (`risk_sim.py`). Reshuffles a set of trade returns thousands of times at your leverage and reports typical and bad-luck drawdown, the chance of losing half the account, and the Kelly leverage (zero when the average trade is not positive). The signal replay now prints this block for its biggest groups at 10x. For your own trades: `python3 research/analysis_checker/risk_sim.py trades_bps.txt --leverage 1,5,10,20,50 --block 5`, one trade per line, net return in basis points of the traded value.
+
+## Walk-forward rule test (v7)
+
+`walk_forward.py` tests 38 simple rules (momentum, breakout, moving-average crossover, mean reversion, always long or short, and the opposite of the trend rules) the way a trader would use them: at each step the best rule is chosen on past bars only, traded on the next stretch it has never seen, and only those unseen bars are scored. The same procedure then runs on 1000 shuffled-return price paths to measure what luck alone earns from "pick the best rule, then trade it". R_50 and R_100 are included as controls, because Deriv builds them as random walks: an edge found there means the test is broken.
+
+    python3 research/analysis_checker/walk_forward.py                    # hourly bars, 8 forex and metal symbols plus 2 controls
+    python3 research/analysis_checker/walk_forward.py --symbols frxEURUSD --gran 86400 --pages 3
+
+Checked on 60 random walks: p <= 0.05 in 5% of them, as it should. Checked on planted momentum and reversal: both found, with the right rule family picked. It can only detect an edge of roughly 0.2 bps per bar or more on 8000 bars, and a weaker edge would not pay the spread anyway.
