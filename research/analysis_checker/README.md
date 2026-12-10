@@ -81,3 +81,18 @@ Everything else is NOT CLEARED.
     python3 research/analysis_checker/walk_forward.py --symbols frxEURUSD --gran 86400 --pages 3
 
 Checked on 60 random walks: p <= 0.05 in 5% of them, as it should. Checked on planted momentum and reversal: both found, with the right rule family picked. It can only detect an edge of roughly 0.2 bps per bar or more on 8000 bars, and a weaker edge would not pay the spread anyway.
+
+## Risk governor (v8)
+
+`risk_governor.py` does not try to create an edge. It shapes the loss. Four levers, strongest first:
+
+1. **Size to the gap.** A spike fills past a stop, so stop distance is not your loss. The tool computes the largest position value per unit of equity such that one spike of twice the worst gap ever measured costs at most your chosen share of the account.
+2. **Fractional sizing.** Risk a share of current equity, so every loss shrinks the next position. Ruin becomes slow decay, and the bleed rate is proportional to size: halve the size, roughly double the half-life.
+3. **Siphon.** Move a share of each new equity high into an account that never trades. The only lever that keeps money rather than rearranging risk.
+4. **Session cap.** Stop after a set session loss and cap trades per session. Protects against a sizing mistake and cuts spread paid.
+
+    python3 research/analysis_checker/risk_governor.py BOOM500:SELL --equity 500      # reads the saved replay
+    python3 research/analysis_checker/risk_governor.py b500.txt --symbol JD75 --risk 0.005
+    python3 research/analysis_checker/risk_governor.py BOOM500:SELL --measure BOOM500 # measure the gap from live ticks
+
+The report always states the half-life of the account in trades and sessions, so the cost of continuing is visible. A test asserts that no combination of settings makes a negative-average strategy end above its start.

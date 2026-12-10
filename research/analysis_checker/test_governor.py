@@ -1,0 +1,111 @@
+import os
+import sys
+import unittest
+
+os.environ["TIMI_TRIAL_LOG"] = "off"    # tests must not write to the real trial ledger
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from analysis_checker import risk_governor as rg  # noqa: E402
+
+
+def boomish(n=1004, seed=1):
+    """BOOM500 SELL shape: wins often, loses big, averages -1.56 bps."""
+    rng = np.random.default_rng(seed)
+    win = rng.random(n) < 0.70
+    net = np.where(win, rng.normal(6, 2, n), -np.abs(rng.normal(16, 6, n)))
+    net = np.clip(net, -25.6, None)
+    return (net - (net.mean() + 1.56)) / 1e4
+
+
+class Sizing(unittest.TestCase):
+    def test_cap_matches_the_arithmetic(self):
+        # 1% of the account on a 100 bps gap doubled to 200 bps => 0.5x exposure
+        self.assertAlmostEqual(rg.max_exposure(0.01, 100.0, safety=2.0), 0.5, places=9)
+        self.assertAlmostEqual(rg.max_exposure(0.02, 50.0, safety=1.0), 4.0, places=9)
+        self.assertEqual(rg.max_exposure(0.01, 0.0), 0.0)
+
+    def test_one_gap_costs_the_budget_and_no_more(self):
+        for risk, gap in ((0.01, 60.0), (0.005, 149.0), (0.02, 95.0)):
+            e = rg.max_exposure(risk, gap)
+            loss = e * (gap * rg.SAFETY / 1e4)
+            self.assertAlmostEqual(loss, risk, places=9)
+
+    def test_lot_hint(self):
+        self.assertAlmostEqual(rg.lot_hint(1000.0, 0.5, 250.0), 2.0, places=9)
+        self.assertEqual(rg.lot_hint(1000.0, 0.5, 0.0), 0.0)
+
+
+class HalfLife(unittest.TestCase):
+    def test_halving_size_roughly_doubles_the_life(self):
+        net = boomish()
+        a, b = rg.half_life(net, 1.0), rg.half_life(net, 0.5)
+        self.assertGreater(b / a, 1.8)
+        self.assertLess(b / a, 2.3)
+
+    def test_positive_edge_never_halves(self):
+        self.assertEqual(rg.half_life(np.full(100, 0.001), 1.0), float("inf"))
+
+    def test_tail_injection_shortens_life(self):
+        net = boomish()
+        self.assertLess(rg.half_life(net, 1.0, tail_bps=150.0, tail_rate=0.01), rg.half_life(net, 1.0))
+
+
+class Governor(unittest.TestCase):
+    def test_sizing_down_removes_ruin(self):
+        net = boomish()
+        big = rg.simulate(net, 10.0, trades=600, sims=400, tail_bps=60.0, tail_rate=0.01)
+        small = rg.simulate(net, 0.8, trades=600, sims=400, tail_bps=60.0, tail_rate=0.01)
+        self.assertGreater(big["p_ruin"], 0.9)
+        self.assertLess(small["p_ruin"], 0.05)
+        self.assertGreater(small["median_end"], big["median_end"])
+
+    def test_direction_never_reverses(self):
+        """No setting can make a negative-average strategy end above the start in the median."""
+        net = boomish()
+        for exposure in (0.2, 0.5, 1.0, 3.0):
+            s = rg.simulate(net, exposure, trades=1500, sims=300, daily_cap=0.02, siphon=0.5,
+                            tail_bps=60.0, tail_rate=0.01)
+            self.assertLess(s["median_end"], 1.0)
+
+    def test_session_cap_stops_trading_and_saves_money(self):
+        net = np.full(400, -0.0005)
+        capped = rg.simulate(net, 5.0, trades=200, sims=200, session_len=20, daily_cap=0.02)
+        free = rg.simulate(net, 5.0, trades=200, sims=200, session_len=20, daily_cap=None)
+        self.assertLess(capped["trades_taken"], free["trades_taken"] * 0.75)
+        self.assertGreater(capped["median_end"], free["median_end"])
+
+    def test_siphon_locks_money_and_cuts_drawdown(self):
+        rng = np.random.default_rng(3)
+        pos = rng.normal(0.0008, 0.004, 1200)          # a winning run, so there are highs to take from
+        off = rg.simulate(pos, 1.0, trades=800, sims=400, siphon=0.0)
+        on = rg.simulate(pos, 1.0, trades=800, sims=400, siphon=0.5)
+        self.assertGreater(on["median_locked"], 0.2)
+        self.assertEqual(off["median_locked"], 0.0)
+        self.assertLess(on["dd95"], off["dd95"])
+        self.assertLess(on["median_end"], off["median_end"])      # locked money stops compounding: the honest cost
+
+    def test_equity_never_goes_negative(self):
+        net = np.array([-0.4, 0.01] * 50)              # a 40% loss at 5x is more than the account
+        s = rg.simulate(net, 5.0, trades=100, sims=100)
+        self.assertGreaterEqual(s["median_end"], 0.0)
+        self.assertTrue(np.isfinite(s["median_end"]))
+
+    def test_report_runs_and_stays_honest(self):
+        txt = rg.report(boomish(), "BOOM500", 500, 60.0, trades=600, sims=200)
+        self.assertIn("SIZE CAP", txt)
+        self.assertIn("capital halves in", txt)
+        self.assertIn("does not", txt)
+        with self.assertRaises(ValueError):
+            rg.simulate([0.01], 1.0)
+
+    def test_measured_gaps_cover_his_symbols(self):
+        for sym in ("BOOM500", "CRASH500", "JD25", "JD75"):
+            self.assertIn(sym, rg.MEASURED_GAP_BPS)
+            self.assertGreater(rg.MEASURED_GAP_BPS[sym], 20.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
