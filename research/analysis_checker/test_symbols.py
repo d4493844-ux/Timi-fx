@@ -1,0 +1,120 @@
+import os
+import sys
+import tempfile
+import unittest
+
+os.environ["TIMI_TRIAL_LOG"] = "off"    # tests must not write to the real trial ledger
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from analysis_checker import symbols as sy  # noqa: E402
+
+# Two gateway shapes: the newer one uses underlying_symbol and plain market keys, the legacy one
+# uses symbol and the *_display_name keys. Both must normalise to the same thing.
+NEW = [{"underlying_symbol": "DSI10", "name": "Drift Switch Index 10", "market": "derived",
+        "submarket": "drift_switch_index"},
+       {"underlying_symbol": "1HZ100V", "name": "Volatility 100 (1s) Index", "market": "derived",
+        "submarket": "random_index"}]
+LEGACY = [{"symbol": "R_100", "display_name": "Volatility 100 Index", "market_display_name": "Derived",
+           "submarket_display_name": "Continuous Indices", "exchange_is_open": 1},
+          {"symbol": "SKEWSTEP_90", "display_name": "Skew Step Index 90", "market_display_name": "Derived",
+           "submarket_display_name": "Skew Step Indices", "exchange_is_open": 1},
+          {"symbol": "TREK_UP_100", "display_name": "Trek Up Index 100", "market_display_name": "Derived",
+           "submarket_display_name": "Trek Indices", "exchange_is_open": 0},
+          {"symbol": "BOOM500", "display_name": "Boom 500 Index", "market_display_name": "Derived",
+           "submarket_display_name": "Crash/Boom Indices", "exchange_is_open": 1},
+          {"symbol": "frxEURUSD", "display_name": "EUR/USD", "market_display_name": "Forex",
+           "submarket_display_name": "Major Pairs", "exchange_is_open": 1}]
+
+
+class Normalise(unittest.TestCase):
+    def test_both_gateway_shapes_normalise_the_same_way(self):
+        for raw in (NEW, LEGACY):
+            rows = sy.normalise(raw)
+            self.assertTrue(all(r["symbol"] and r["display"] for r in rows))
+            self.assertTrue(all(set(r) == {"symbol", "display", "market", "submarket", "open"} for r in rows))
+
+    def test_underlying_symbol_is_used_when_symbol_is_absent(self):
+        self.assertEqual([r["symbol"] for r in sy.normalise(NEW)], ["DSI10", "1HZ100V"])
+
+    def test_rows_without_a_code_are_dropped(self):
+        self.assertEqual(sy.normalise([{"display_name": "Nameless"}]), [])
+
+    def test_a_shut_market_is_recorded(self):
+        trek = [r for r in sy.normalise(LEGACY) if r["symbol"] == "TREK_UP_100"][0]
+        self.assertFalse(trek["open"])
+
+
+class Tagging(unittest.TestCase):
+    def test_the_untested_families_are_found_by_name(self):
+        rows = sy.normalise(LEGACY + NEW)
+        tagged = {r["symbol"]: sy.tag(r) for r in rows if sy.tag(r)}
+        self.assertIn("SKEWSTEP_90", tagged)
+        self.assertIn("TREK_UP_100", tagged)
+        self.assertIn("DSI10", tagged)
+        self.assertIn("asymmetric", tagged["SKEWSTEP_90"])
+
+    def test_the_measured_families_are_marked_closed_and_not_untested(self):
+        rows = {r["symbol"]: r for r in sy.normalise(LEGACY + NEW)}
+        for code in ("R_100", "BOOM500", "1HZ100V"):
+            self.assertTrue(sy.is_closed(rows[code]), code)
+            self.assertIsNone(sy.tag(rows[code]), code)
+
+    def test_forex_is_neither_tagged_nor_closed(self):
+        eur = {r["symbol"]: r for r in sy.normalise(LEGACY)}["frxEURUSD"]
+        self.assertIsNone(sy.tag(eur))
+        self.assertFalse(sy.is_closed(eur))
+
+    def test_a_submarket_name_alone_is_enough_to_tag(self):
+        row = {"symbol": "X", "display": "Index 7", "market": "Derived", "submarket": "Range Break Indices"}
+        self.assertIsNotNone(sy.tag(row))
+
+
+class Report(unittest.TestCase):
+    def test_structured_view_lists_only_untested_symbols_and_a_ready_command(self):
+        txt = sy.format_list(sy.normalise(LEGACY + NEW), structured_only=True)
+        self.assertIn("SKEWSTEP_90", txt)
+        self.assertIn("DSI10", txt)
+        self.assertNotIn("BOOM500", txt)
+        self.assertIn("structure_audit.py --symbols", txt)
+
+    def test_skew_step_is_not_swallowed_by_the_step_index_pattern(self):
+        """The second collision: "step index" sits inside "Skew Step Index", which closed an untested family."""
+        row = {"symbol": "X", "display": "Skew Step Index 90", "market": "Derived", "submarket": ""}
+        self.assertIsNotNone(sy.tag(row))
+        self.assertFalse(sy.is_closed(row))
+        plain = {"symbol": "Y", "display": "Step Index", "market": "Derived", "submarket": ""}
+        self.assertIsNone(sy.tag(plain))
+        self.assertTrue(sy.is_closed(plain))
+
+    def test_dex_does_not_match_inside_the_word_index(self):
+        """The bug these tests found: a substring test tagged every symbol, because every name ends in Index."""
+        for name in ("Volatility 100 Index", "Boom 500 Index", "Step Index", "Jump 25 Index"):
+            self.assertIsNone(sy.tag({"symbol": "X", "display": name, "market": "Derived", "submarket": ""}), name)
+        self.assertIsNotNone(sy.tag({"symbol": "X", "display": "DEX 600 UP Index", "market": "Derived",
+                                     "submarket": ""}))
+
+    def test_structured_view_says_so_when_nothing_matches(self):
+        txt = sy.format_list(sy.normalise([LEGACY[0]]), structured_only=True)
+        self.assertIn("None found", txt)
+        self.assertIn("--grep", txt)
+
+    def test_full_view_groups_and_counts(self):
+        txt = sy.format_list(sy.normalise(LEGACY + NEW))
+        self.assertIn("ACTIVE SYMBOLS", txt)
+        self.assertIn("[untested]", txt)
+        self.assertIn("[closed]", txt)
+        self.assertIn("Major Pairs", txt)
+
+    def test_csv_round_trip(self):
+        rows = sy.normalise(LEGACY)
+        p = sy.save_csv(rows, os.path.join(tempfile.mkdtemp(), "s.csv"))
+        with open(p) as f:
+            body = f.read()
+        self.assertIn("symbol,display,market,submarket,open", body)
+        self.assertIn("BOOM500", body)
+        self.assertEqual(body.count("\n"), len(rows) + 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

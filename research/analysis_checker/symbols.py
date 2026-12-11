@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""
+What can this account actually trade? The real symbol codes, from Deriv.
+
+Every guess I made at a symbol code was wrong, and a wrong code just fails validation, so nothing gets
+measured. This asks Deriv for the authoritative list and groups it so the structured families are obvious.
+
+    python3 research/analysis_checker/symbols.py                       # everything, grouped
+    python3 research/analysis_checker/symbols.py --structured          # only the families worth auditing
+    python3 research/analysis_checker/symbols.py --grep drift
+    python3 research/analysis_checker/symbols.py --save               # write data/symbols.csv
+
+The structured families are the ones Deriv describes as having drift, bias, asymmetric steps, resets or
+boundary events. Those are the ones the structure audit is for. The volatility, jump, boom, crash and step
+families are already measured and closed.
+"""
+import argparse
+import asyncio
+import csv
+import json
+import os
+import re
+import sys
+from typing import Dict, List, Optional, Sequence
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, "data")
+DEFAULT_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+
+# Families whose drift is NOT established, keyed by what to look for in the display name.
+STRUCTURED = {
+    "drift": "Drift Switching: regimes with a stated drift",
+    "trek": "Trek: a stated directional bias",
+    "skew": "Skew Step: asymmetric step probabilities",
+    "dex": "DEX: spikes and drops at stated intervals",
+    "range break": "Range Break: boundary events",
+    "daily reset": "Daily Reset: resets each day",
+    "hybrid": "Hybrid: real-market behaviour mixed in",
+    "volatility switch": "Volatility Switch: the volatility level itself changes",
+}
+# Families already measured at zero gross drift across 85,547 trades.
+CLOSED = ("volatility 10", "volatility 25", "volatility 50", "volatility 75", "volatility 100",
+          "volatility 150", "volatility 250", "jump ", "boom ", "crash ", "step index")
+
+
+def fetch(url: Optional[str] = None, timeout: int = 25) -> List[Dict]:
+    """The active_symbols call. Public, no authentication."""
+    try:
+        import websockets
+    except ImportError:
+        raise SystemExit("pip install --user websockets")
+    url = url or os.environ.get("TIMI_DERIV_URL") or DEFAULT_URL
+
+    async def go() -> List[Dict]:
+        async with websockets.connect(url, open_timeout=timeout, close_timeout=5) as ws:
+            await ws.send(json.dumps({"active_symbols": "brief", "product_type": "basic"}))
+            for _ in range(12):
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                if msg.get("error"):
+                    raise RuntimeError(msg["error"].get("message", "refused"))
+                if msg.get("active_symbols") is not None:
+                    return msg["active_symbols"]
+        raise RuntimeError("no symbol list came back")
+
+    return asyncio.run(go())
+
+
+def normalise(raw: Sequence[Dict]) -> List[Dict]:
+    """Keeps only what matters, under stable names, whichever gateway answered."""
+    out = []
+    for s in raw:
+        code = s.get("symbol") or s.get("underlying_symbol") or ""
+        if not code:
+            continue
+        out.append({"symbol": code,
+                    "display": s.get("display_name") or s.get("name") or code,
+                    "market": s.get("market_display_name") or s.get("market") or "",
+                    "submarket": s.get("submarket_display_name") or s.get("submarket") or "",
+                    "open": bool(s.get("exchange_is_open", 1))})
+    return sorted(out, key=lambda r: (r["market"], r["submarket"], r["display"]))
+
+
+def _words(hay: str, keys) -> Optional[str]:
+    """Whole-word match, returning the key that hit. A substring test is wrong in both directions here:
+    "dex" sits inside "index" so it tagged every symbol, and "step index" sits inside "Skew Step Index" so it
+    closed a family that was never measured."""
+    for k in keys:
+        if re.search(r"\b" + re.escape(k.strip()) + r"\b", hay):
+            return k
+    return None
+
+
+def tag(row: Dict) -> Optional[str]:
+    """Which untested family a symbol belongs to, if any. Takes precedence over the closed list, because a
+    Skew Step index is a Skew Step index whatever else its name contains."""
+    hit = _words(f"{row['display']} {row['submarket']}".lower(), STRUCTURED)
+    return STRUCTURED[hit] if hit else None
+
+
+def is_closed(row: Dict) -> bool:
+    """Drift already measured at zero. Never true for a symbol an untested family claims."""
+    if tag(row):
+        return False
+    return _words(row["display"].lower(), CLOSED) is not None
+
+
+def save_csv(rows: Sequence[Dict], path: Optional[str] = None) -> str:
+    path = path or os.path.join(DATA, "symbols.csv")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["symbol", "display", "market", "submarket", "open"])
+        w.writeheader()
+        w.writerows(rows)
+    return path
+
+
+def format_list(rows: Sequence[Dict], structured_only: bool = False) -> str:
+    L: List[str] = []
+    if structured_only:
+        hits = [r for r in rows if tag(r)]
+        L += [f"UNTESTED FAMILIES  ({len(hits)} symbols)", "",
+              "These are the ones Deriv describes as having structure. Drift is NOT established for them,",
+              "which is the whole reason to audit them.", "",
+              "symbol              display                              why it is worth testing"]
+        for r in hits:
+            L.append(f"{r['symbol']:<19} {r['display'][:36]:<37} {tag(r)}")
+        if hits:
+            L += ["", "Run the audit on these:",
+                  "  python3 research/analysis_checker/structure_audit.py --symbols "
+                  + ",".join(r["symbol"] for r in hits[:8])]
+        else:
+            L += ["", "None found. Either this account cannot trade them, or Deriv names them differently in",
+                  "the API than on the marketing pages. Try --grep with a word from the product name."]
+        return "\n".join(L)
+
+    by: Dict[str, List[Dict]] = {}
+    for r in rows:
+        by.setdefault(f"{r['market']} / {r['submarket']}", []).append(r)
+    L.append(f"ACTIVE SYMBOLS  ({len(rows)} total)")
+    for group, items in by.items():
+        L += ["", f"{group}  ({len(items)})"]
+        for r in items:
+            mark = "  [untested]" if tag(r) else ("  [closed]" if is_closed(r) else "")
+            L.append(f"  {r['symbol']:<19} {r['display'][:40]:<41}{'' if r['open'] else ' (shut)'}{mark}")
+    n_new = sum(1 for r in rows if tag(r))
+    n_old = sum(1 for r in rows if is_closed(r))
+    L += ["", f"[closed] {n_old} symbols whose drift is already measured at zero. [untested] {n_new} worth auditing."]
+    return "\n".join(L)
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--structured", action="store_true", help="only the families whose drift is untested")
+    ap.add_argument("--grep", default=None, help="filter on the code or display name")
+    ap.add_argument("--market", default=None, help="filter on the market, e.g. derived or forex")
+    ap.add_argument("--save", action="store_true")
+    ap.add_argument("--url", default=None)
+    a = ap.parse_args(argv)
+    rows = normalise(fetch(a.url))
+    if a.market:
+        rows = [r for r in rows if a.market.lower() in f"{r['market']} {r['submarket']}".lower()]
+    if a.grep:
+        rows = [r for r in rows if re.search(a.grep, f"{r['symbol']} {r['display']}", re.I)]
+    if not rows:
+        raise SystemExit("nothing matched")
+    print(format_list(rows, a.structured))
+    if a.save:
+        print(f"\nsaved to {save_csv(rows)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -168,14 +168,17 @@ def fetch_quote(symbol: str, duration_sec: int, stake: float = 1.0, contract_typ
         url = getattr(dh, "WS_URL", None) or os.environ.get(
             "TIMI_DERIV_URL", "wss://api.derivws.com/trading/v1/options/ws/public")
         async with websockets.connect(url, open_timeout=timeout, close_timeout=5) as ws:
-            await ws.send(json.dumps({"proposal": 1, "amount": stake, "basis": "stake",
-                                      "contract_type": contract_type, "currency": currency,
-                                      "duration": duration_sec, "duration_unit": "s",
-                                      "symbol": symbol, "underlying_symbol": symbol}))
-            for _ in range(12):
+            # The newer gateway takes `underlying_symbol` and rejects `symbol`; the legacy one is the
+            # other way round. Try each rather than guessing which gateway answered.
+            base = {"proposal": 1, "amount": stake, "basis": "stake", "contract_type": contract_type,
+                    "currency": currency, "duration": duration_sec, "duration_unit": "s"}
+            last = "no proposal came back"
+            for field in ("underlying_symbol", "symbol"):
+                await ws.send(json.dumps({**base, field: symbol}))
                 msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
                 if msg.get("error"):
-                    raise RuntimeError(msg["error"].get("message", "proposal refused"))
+                    last = msg["error"].get("message", "proposal refused")
+                    continue
                 p = msg.get("proposal")
                 if p:
                     payout = float(p.get("payout", 0.0))
@@ -183,7 +186,7 @@ def fetch_quote(symbol: str, duration_sec: int, stake: float = 1.0, contract_typ
                     return {"payout": payout, "ask_price": ask,
                             "payout_multiple": payout / ask if ask > 0 else float("nan"),
                             "spot": p.get("spot"), "display": p.get("longcode", "")[:120]}
-        raise RuntimeError("no proposal came back")
+            raise RuntimeError(f"{last}. Get the real code from symbols.py and pass it to --symbol.")
 
     return asyncio.run(go())
 

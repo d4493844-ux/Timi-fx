@@ -218,3 +218,12 @@ So Rise is structurally the worse side, by an amount that grows with volatility 
     python3 research/analysis_checker/payoff.py table
     python3 research/analysis_checker/payoff.py quote --symbol R_100 --duration 300
     python3 research/analysis_checker/structure_audit.py --list
+
+### Finding the real symbol codes
+
+`symbols.py` calls Deriv's `active_symbols` and groups the result, because every code I guessed was wrong and a wrong code fails validation without measuring anything. It marks each symbol `[closed]` if its drift is already measured at zero, or `[untested]` if it belongs to a family Deriv describes as having drift, bias, asymmetric steps, resets or boundary events, and prints a ready-made `structure_audit.py` command for the untested ones. Tests cover both gateway response shapes, since the newer one returns `underlying_symbol` and plain market keys while the legacy one returns `symbol` and `*_display_name`.
+
+`payoff.py quote` now tries `underlying_symbol` and then `symbol`, rather than assuming which gateway answered, and on failure says to get the real code from `symbols.py`.
+
+    python3 research/analysis_checker/symbols.py --structured
+    python3 research/analysis_checker/symbols.py --grep "drift|trek|skew|dex"
