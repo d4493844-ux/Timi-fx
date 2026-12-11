@@ -190,3 +190,31 @@ It always saves the rendered HTML beside the CSV. The parsing is separated from 
 
     python3 research/analysis_checker/spec_scrape.py
     python3 research/analysis_checker/spec_scrape.py --html data/deriv_specs.html
+
+## Structure audit and contract payoff (v13)
+
+Two modules for the questions that remained after directional prediction was closed.
+
+### `structure_audit.py`
+
+For the families that are not symmetric random walks: Drift Switching, Trek, Skew Step, DEX, Daily Reset, Range Break. A cryptographically secure generator makes the next tick unpredictable; it does not make the process driftless. Those are separate claims and only the second closes a family. Three tests decide it:
+
+1. **Drift.** Mean return over non-overlapping holds, with a confidence interval, against the spread. Zero drift means a fair game, so every entry rule has zero expectancy and the family closes whatever its internal structure.
+2. **Regimes.** Overall drift can be zero while each regime has a drift of its own — a test plants exactly that case and asserts the drift test misses it while the regime test catches it. States come from trailing data only, and a test rewrites the price series mid-way to prove no state label sees its own future. A permutation null on the state labels gives the p-value.
+3. **Step shape.** Up and down probabilities and sizes, and whether the probability-weighted asymmetry nets to zero. Skew Step's 80/20 claim is a shape if it nets to zero and a drift if it does not; tests cover both cases.
+
+The report always states the smallest drift the sample could detect, so "no drift" never gets confused with "not measured".
+
+### `payoff.py`
+
+The one question with no forecasting in it. Deriv publishes each index's volatility, which fixes the true probability of every contract outcome by arithmetic, so `fair payout = 1/p` and `house edge = 1 - p x payout`.
+
+One result falls out before any quote is fetched. These are built as price martingales — confirmed by the 85,547-trade measurement — and a flat mean with a log-normal shape means a falling median:
+
+    P(price ends higher) = Phi(-sigma sqrt(T) / 2) < 0.5
+
+So Rise is structurally the worse side, by an amount that grows with volatility and duration: 0.02% on R_100 over ten seconds, 2.09% over a day, 5.22% on Volatility 250 (1s) over a day. If a broker quotes one payout for both sides of a long-dated high-volatility contract, the Fall side carries a materially smaller edge. A test asserts that case turns the house edge negative.
+
+    python3 research/analysis_checker/payoff.py table
+    python3 research/analysis_checker/payoff.py quote --symbol R_100 --duration 300
+    python3 research/analysis_checker/structure_audit.py --list
