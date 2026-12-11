@@ -181,3 +181,12 @@ On the six AUD pairs read off Deriv's own specification table, the markup is str
     python3 research/analysis_checker/swap_audit.py --table pairs.csv    # instrument,swap_long,swap_short
 
 The symmetric-markup model is an assumption. The report cross-checks it by comparing the implied differential against the real policy-rate gap, and `annualise` is validated against Deriv's own worked example from their swap calculator (0.2 lots short AUDJPY, about USD 1.76 a night).
+
+### Getting the table out of the page
+
+`spec_scrape.py` renders `deriv.com/trading-specifications` in headless Chromium and clicks through the tabs and pagination, because the rows are built by JavaScript and a plain HTTP request returns none of them. It writes `data/deriv_specs.csv`, which `swap_audit.py --table` reads directly.
+
+It always saves the rendered HTML beside the CSV. The parsing is separated from the browser work and tested against saved markup — including a page with the columns in a different order, since Deriv's regional sites vary — so if the selectors miss on the live page the saved HTML can be parsed offline rather than guessed at. A table with no swap columns raises with the header it actually found.
+
+    python3 research/analysis_checker/spec_scrape.py
+    python3 research/analysis_checker/spec_scrape.py --html data/deriv_specs.html
