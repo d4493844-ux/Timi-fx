@@ -55,9 +55,31 @@ def max_exposure(risk_frac: float, gap_bps: float, safety: float = SAFETY) -> fl
 
 
 def lot_hint(equity: float, exposure: float, price: float, contract_size: float = 1.0) -> float:
-    """Position value and a lot figure, for symbols where one lot is `contract_size` units of the index."""
+    """Lots the size cap allows. On Deriv synthetics the contract size is 1, so position value = lots x price."""
     value = equity * exposure
     return float(value / (price * contract_size)) if price > 0 else 0.0
+
+
+def min_safe_equity(min_lot: float, price: float, exposure: float, contract_size: float = 1.0) -> float:
+    """Smallest account that can trade ONE minimum lot without breaking the size cap."""
+    return float(min_lot * contract_size * price / exposure) if exposure > 0 else float("inf")
+
+
+def lot_verdict(equity: float, exposure: float, price: float, min_lot: float, contract_size: float = 1.0) -> List[str]:
+    """Whether the broker's minimum lot fits inside the size cap, and what the smallest order really costs."""
+    allowed = lot_hint(equity, exposure, price, contract_size)
+    need = min_safe_equity(min_lot, price, exposure, contract_size)
+    forced = min_lot * contract_size * price / equity if equity > 0 else float("inf")
+    out = [f"  Price {price:,.2f}, contract size {contract_size:g}: the cap allows {allowed:.3f} lots.",
+           f"  Broker minimum is {min_lot:g} lots = {min_lot * contract_size * price:,.0f} of position value."]
+    if allowed >= min_lot:
+        out.append(f"  That fits. Trade {max(min_lot, round(allowed, 2)):.2f} lots or less.")
+    else:
+        out += [f"  THAT DOES NOT FIT. The smallest order the broker accepts is {forced:.1f}x your equity, "
+                f"which is the top row of the table above.",
+                f"  To trade one minimum lot inside the cap you need about {need:,.0f} in the account.",
+                f"  Until then, the size that is safe is not available to you on this symbol."]
+    return out
 
 
 def measure_gap(symbol: str, pages: int = 40) -> float:
@@ -152,6 +174,7 @@ def _fmt_hl(h: float, session_len: int) -> str:
 def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, risk_frac: float = 0.01,
            session_len: int = 20, daily_cap: float = 0.02, siphon: float = 0.5, trades: int = 2000,
            sims: int = 1500, price: Optional[float] = None, tail_rate: Optional[float] = None,
+           min_lot: Optional[float] = None, contract_size: float = 1.0,
            compare: Sequence[float] = (10.0, 5.0)) -> str:
     net = np.asarray(net, float)
     cap = max_exposure(risk_frac, gap_bps)
@@ -165,7 +188,8 @@ def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, ris
              f"Equity {equity:,.0f}. Risk cap {risk_frac * 100:.1f}% of the account on one spike.", ""]
     lines += [f"SIZE CAP: position value at most {cap:.2f}x equity = {equity * cap:,.0f} per trade."]
     if price:
-        lines.append(f"  At a price of {price:,.2f} that is about {lot_hint(equity, cap, price):.3f} units (check your contract size).")
+        lines += lot_verdict(equity, cap, price, min_lot, contract_size) if min_lot else [
+            f"  At a price of {price:,.2f} that is about {lot_hint(equity, cap, price, contract_size):.3f} lots."]
     lines += [f"  A stop cannot do this job: the spike fills past it. Size is the only hard cap.", "",
               "WHAT EACH SETTING DOES (same trades, reshuffled, real spike gap put back in):", "",
               "setting                         median end  worst 10%  best 10%  bad drawdown  lose half  capital halves in"]
@@ -209,6 +233,17 @@ def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, ris
     return "\n".join(lines)
 
 
+def cached_price(symbol: str) -> Optional[float]:
+    """Last close from the candles already downloaded for this symbol, so no network call is needed."""
+    from analysis_checker import candles, signal_bridge
+    path = os.path.join(signal_bridge.DATA_DIR, f"{symbol.upper()}_1M.csv")
+    try:
+        d = candles.load_ohlc_csv(path)
+        return float(d["close"][-1])
+    except Exception:
+        return None
+
+
 def load_trades(spec: str) -> np.ndarray:
     """A trades file, or SYMBOL:SIDE read straight from the saved signal replay."""
     if os.path.exists(spec):
@@ -246,7 +281,9 @@ def main(argv=None) -> None:
     ap.add_argument("--siphon", type=float, default=0.5, help="share of each new equity high moved out of the market")
     ap.add_argument("--trades", type=int, default=2000)
     ap.add_argument("--sims", type=int, default=1500)
-    ap.add_argument("--price", type=float, default=None, help="current price, to turn the size cap into units")
+    ap.add_argument("--price", type=float, default=None, help="current price; omitted, it is read from the cached candles")
+    ap.add_argument("--min-lot", type=float, default=None, help="broker minimum volume (MT5: right-click symbol, Specification)")
+    ap.add_argument("--contract-size", type=float, default=1.0, help="units per lot; 1 on Deriv synthetics")
     a = ap.parse_args(argv)
     net = load_trades(a.file)
     if ":" in a.file and not os.path.exists(a.file):
@@ -256,7 +293,9 @@ def main(argv=None) -> None:
         print(f"measured worst single-tick move on {a.measure}: {gap:.0f} bps", flush=True)
     else:
         gap = a.gap_bps if a.gap_bps is not None else MEASURED_GAP_BPS.get(a.symbol.upper(), DEFAULT_GAP_BPS)
-    print(report(net, a.symbol, a.equity, gap, a.risk, a.session, a.daily_cap, a.siphon, a.trades, a.sims, a.price))
+    price = a.price if a.price is not None else cached_price(a.symbol)
+    print(report(net, a.symbol, a.equity, gap, a.risk, a.session, a.daily_cap, a.siphon, a.trades, a.sims, price,
+                 min_lot=a.min_lot, contract_size=a.contract_size))
 
 
 if __name__ == "__main__":

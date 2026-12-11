@@ -107,5 +107,32 @@ class Governor(unittest.TestCase):
             self.assertGreater(rg.MEASURED_GAP_BPS[sym], 20.0)
 
 
+class MinimumLot(unittest.TestCase):
+    def test_minimum_lot_too_big_is_called_out(self):
+        cap = rg.max_exposure(0.01, 60.0)                      # 0.833x
+        out = "\n".join(rg.lot_verdict(equity=20.0, exposure=cap, price=1300.0, min_lot=0.2))
+        self.assertIn("DOES NOT FIT", out)
+        self.assertIn("13.0x your equity", out)
+
+    def test_minimum_lot_fits_on_a_bigger_account(self):
+        cap = rg.max_exposure(0.01, 60.0)
+        out = "\n".join(rg.lot_verdict(equity=2000.0, exposure=cap, price=1300.0, min_lot=0.2))
+        self.assertIn("fits", out)
+        self.assertNotIn("DOES NOT FIT", out)
+
+    def test_min_safe_equity_arithmetic(self):
+        cap = rg.max_exposure(0.01, 60.0)
+        need = rg.min_safe_equity(0.2, 1300.0, cap)
+        self.assertAlmostEqual(need * cap, 0.2 * 1300.0, places=6)
+        self.assertAlmostEqual(rg.lot_hint(need, cap, 1300.0), 0.2, places=9)
+
+    def test_report_accepts_lot_arguments(self):
+        txt = rg.report(boomish(), "BOOM500", 20, 60.0, trades=400, sims=120, price=1300.0, min_lot=0.2)
+        self.assertIn("DOES NOT FIT", txt)
+
+    def test_cached_price_missing_is_none(self):
+        self.assertIsNone(rg.cached_price("NOSUCHSYMBOL123"))
+
+
 if __name__ == "__main__":
     unittest.main()
