@@ -150,3 +150,14 @@ What it models that a vectorized backtest cannot:
     python3 research/analysis_checker/execution.py BOOM500 --side sell --equity 2000 --stop-bps 20 --hold 5
 
 `compare_to_vectorized` reports what the naive backtest would have claimed on the identical trades, which isolates the cost of the gap-through assumption from everything else.
+
+## Fit scan (v11)
+
+`fit_scan.py` answers two questions together, because they interact: which symbols the account can legally trade at the governor's size cap, and what the execution engine does on them.
+
+Tradability is `min_lot x contract_size x price <= equity x cap`. It has nothing to do with the strategy, and for a small account it rules out most symbols. The minimum lots in `MIN_LOT` are Deriv's published figures, they differ between its regional sites, and they must be verified in MT5 (right-click the symbol, Specification, "Volume min"); `--lots-file` takes a `symbol,min_lot` file to override them.
+
+The backtest half is a self-check on the whole toolchain. The volatility indices are generated as a driftless random walk, so a fixed-direction trade on one has an expected return of exactly zero before costs and minus the spread after. The report prints that theoretical figure next to the measured one and flags any symbol that beats it by more than three standard errors as a suspected bug rather than an edge. On simulated walks all ten volatility indices come back within 2.5 standard errors of minus the spread, at every spread level, both sides, every hold length and every volatility level — which is the evidence that the engine is measuring and not flattering.
+
+    python3 research/analysis_checker/fit_scan.py --equity 20 --cap 0.87
+    python3 research/analysis_checker/fit_scan.py --equity 20 --cap 0.87 --backtest --pages 20

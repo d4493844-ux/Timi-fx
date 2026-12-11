@@ -138,6 +138,7 @@ class Result:
     start_equity: float = 0.0
     stopped_out: int = 0
     halted_sessions: int = 0
+    rejected_total: int = 0
 
     @property
     def net_bps(self) -> List[float]:
@@ -160,12 +161,14 @@ class Result:
             L.append(f"average {b.mean():+.2f} bps per trade, win {(b > 0).mean() * 100:.0f}%, "
                      f"worst {b.min():+.1f} bps, best {b.max():+.1f} bps")
         L.append(f"stop-outs {self.stopped_out}, sessions halted on the loss cap {self.halted_sessions}, "
-                 f"orders rejected {len(self.rejected)}")
+                 f"orders rejected {max(self.rejected_total, len(self.rejected)):,}")
         if self.rejected:
             seen: Dict[str, int] = {}
             for r in self.rejected:
                 seen[r.split(":")[0]] = seen.get(r.split(":")[0], 0) + 1
-            L.append("  rejections: " + ", ".join(f"{k} x{v}" for k, v in sorted(seen.items(), key=lambda kv: -kv[1])))
+            L.append("  reasons: " + "; ".join(sorted({r for r in self.rejected}))[:400])
+            if not self.closed and self.rejected_total:
+                L.append("  NOTHING TRADED. Every order was refused, so the equity above is untouched, not a result.")
         return "\n".join(L)
 
 
@@ -231,27 +234,31 @@ class BacktestBroker(Broker):
         self._pending.append(Order(-self._pos.side, self._pos.lots, MARKET, tag=f"close:{reason}", placed_at=self.i))
         return True
 
+    REJECT_LOG_CAP = 200          # keep the reason, not 80,000 copies of it
+
+    def _reject(self, why: str) -> bool:
+        if len(self.res.rejected) < self.REJECT_LOG_CAP:
+            self.res.rejected.append(why)
+        self.res.rejected_total = getattr(self.res, "rejected_total", 0) + 1
+        return False
+
     def _order(self, side: int, lots: float, stop, target, tag) -> bool:
         if self._halted:
-            self.res.rejected.append("session halted: loss cap reached")
-            return False
+            return self._reject("session halted: loss cap reached")
         if self._pos is not None or any(o.tag != "close" for o in self._pending):
-            self.res.rejected.append("one position at a time")
-            return False
+            return self._reject("one position at a time")
         want = self.inst.round_lots(lots)
         if want <= 0:
-            self.res.rejected.append(f"below broker minimum: {lots:.4f} < {self.inst.min_lot:g} lots")
-            return False
+            return self._reject(f"below broker minimum: {lots:.4f} < {self.inst.min_lot:g} lots")
         cap = self.max_lots()
         if cap <= 0:
-            self.res.rejected.append(
+            return self._reject(
                 f"size cap: the broker minimum of {self.inst.min_lot:g} lots is "
                 f"{self.inst.min_lot * self.inst.contract_size * self.mid / max(self.equity, 1e-9):.1f}x equity, "
                 f"over the {self.limits.max_exposure:.2f}x cap")
-            return False
         if want > cap + 1e-12:
-            self.res.rejected.append(f"size cap: {want:.3f} lots exceeds the {cap:.3f} the {self.limits.max_exposure:.2f}x cap allows")
-            return False
+            return self._reject(f"size cap: {want:.3f} lots exceeds the {cap:.3f} the "
+                                f"{self.limits.max_exposure:.2f}x cap allows")
         self._pending.append(Order(side, want, MARKET, tag=tag, placed_at=self.i))
         self._pend_stop, self._pend_target = stop, target
         return True
@@ -436,8 +443,19 @@ def main(argv=None) -> None:
     lots = a.lots
     if lots is None:
         br.mid = float(p[0])
-        lots = br.max_lots() or inst.min_lot
-        print(f"size: {lots:g} lots ({'the cap' if a.max_exposure else 'no cap set, using the broker minimum'})", flush=True)
+        allowed = br.max_lots()
+        if allowed > 0:
+            lots = allowed
+            print(f"size: {lots:g} lots" + (f" (the {a.max_exposure:.2f}x cap allows this much)" if a.max_exposure
+                                            else " (no cap set, broker maximum)"), flush=True)
+        else:
+            lots = inst.min_lot
+            need = inst.min_lot * inst.contract_size * float(p[0]) / max(a.max_exposure or 1.0, 1e-9)
+            print(f"THE CAP ALLOWS NO TRADABLE SIZE. The broker minimum of {inst.min_lot:g} lots at "
+                  f"{float(p[0]):,.2f} is {inst.min_lot * float(p[0]) / max(a.equity, 1e-9):.1f}x your equity, "
+                  f"over the {a.max_exposure:.2f}x cap.\n"
+                  f"  An account of about {need:,.0f} would be needed to place one minimum lot inside the cap.\n"
+                  f"  Running anyway at {lots:g} lots so you can see every order refused.", flush=True)
     side = BUY if a.side == "buy" else SELL
     res = run(br, FixedDirection(side, lots, a.stop_bps, a.hold, a.gap), p,
               progress=lambda i, n: print(f"  tick {i:,} of {n:,}", flush=True))

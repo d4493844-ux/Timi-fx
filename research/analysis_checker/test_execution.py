@@ -223,7 +223,15 @@ class Accounting(unittest.TestCase):
         r = ex.run(br, Once(ex.SELL, 0.2, at=0), np.full(10, 6048.47))
         txt = r.summary()
         self.assertIn("orders rejected", txt)
-        self.assertIn("rejections:", txt)
+        self.assertIn("reasons:", txt)
+        self.assertIn("NOTHING TRADED", txt)
+
+    def test_rejection_log_is_capped_but_the_count_is_not(self):
+        br = ex.BacktestBroker(inst(min_lot=0.2), 20.0, ex.RiskLimits(max_exposure=0.87))
+        r = ex.run(br, ex.FixedDirection(ex.SELL, 0.2, hold=1, gap=0), np.full(3000, 6048.47))
+        self.assertEqual(r.rejected_total, 3000)
+        self.assertLessEqual(len(r.rejected), ex.BacktestBroker.REJECT_LOG_CAP)
+        self.assertIn("3,000", r.summary())
 
 
 class AgainstTheVectorizedVersion(unittest.TestCase):
