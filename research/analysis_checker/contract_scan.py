@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""
+Sweep Deriv's contract menu for prices that disagree with the published generator.
+
+The index itself cannot be traded profitably: the mean is zero and that is arithmetic. But Deriv also sells
+CONTRACTS on the index, and a contract's fair value depends on the whole distribution, not just its mean. The
+distribution is published. So every contract has a computable fair price, and the only question is whether
+what Deriv charges matches it.
+
+The specific reason to expect it might not: Boom and Crash are JUMP processes. Tiny moves, then a discrete
+leap. The volatility indices are DIFFUSIONS. Barrier mathematics for the two is completely different, not
+approximately the same:
+
+    diffusion    P(touch b) from the reflection principle on Brownian motion
+    jump         P(touch b) is essentially P(at least one spike arrives) = 1 - (1 - rate)^N
+
+This prices every contract BOTH ways - by simulating the actual published process, and by the diffusion model
+a generic pricer would use - and reports where the two disagree. A large disagreement is where a mispricing
+can hide, because that is where using the wrong model costs the most. Then it compares both against Deriv's
+live quote.
+
+    python3 research/analysis_checker/contract_scan.py models --symbol BOOM500
+    python3 research/analysis_checker/contract_scan.py list --symbol BOOM500
+    python3 research/analysis_checker/contract_scan.py scan --symbol BOOM500 --pages 40
+
+Nothing here is a forecast. If a quote tracks the diffusion price while the underlying jumps, the gap is an
+edge that needs no view on direction at all. If every quote matches the jump price, that is a measurement and
+the menu is closed.
+"""
+import argparse
+import asyncio
+import json
+import math
+import os
+import sys
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from analysis_checker import payoff as pf  # noqa: E402
+
+DEFAULT_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+
+
+# ---------------------------------------------------------------- the published process, measured
+
+def fit_jump(prices: Sequence[float], mult: float = 8.0) -> Dict:
+    """Recovers the jump parameters from tick history: spike rate, spike size, and the drift between spikes.
+
+    Measured rather than taken from the marketing page, because the drift is what makes the mean zero and it
+    is not published anywhere."""
+    p = np.asarray(prices, float)
+    r = np.diff(p) / p[:-1]
+    med = float(np.median(np.abs(r)))
+    big = np.abs(r) > mult * max(med, 1e-12)
+    n_big = int(big.sum())
+    if n_big < 20:
+        raise ValueError(f"only {n_big} spikes found; fetch more ticks or lower --mult")
+    spikes = r[big]
+    quiet = r[~big]
+    return {"rate": n_big / len(r), "every": len(r) / n_big,
+            "spike_mean_bps": float(spikes.mean() * 1e4), "spike_sd_bps": float(spikes.std(ddof=1) * 1e4),
+            "spike_sign": 1 if spikes.mean() > 0 else -1,
+            "drift_bps": float(quiet.mean() * 1e4), "quiet_sd_bps": float(quiet.std(ddof=1) * 1e4),
+            "gross_mean_bps": float(r.mean() * 1e4), "ticks": len(r), "spikes": n_big}
+
+
+# ---------------------------------------------------------------- exact pricing for a step process
+
+EXACT_MAX_STEPS = 2000      # above this the integer sums get slow; the normal form takes over
+
+
+def rw_reaches(n: int, k: int, exact_limit: int = EXACT_MAX_STEPS) -> float:
+    """P(a symmetric +/-1 walk reaches +k at some point within n steps).
+
+    Reflection principle: P(max >= k) = 2 P(S_n >= k) - P(S_n = k). Computed in exact integer arithmetic up
+    to `exact_limit` steps - verified against brute-force enumeration of every path for n up to 12 - and by
+    the Brownian limit 2 Phi(-k/sqrt(n)) above it.
+
+    The case that matters most needs no arithmetic at all: k > n returns exactly zero, because a walk of n
+    unit steps cannot reach k. No diffusion model ever returns an exact zero, and that asymmetry is the whole
+    point of pricing a step process properly."""
+    k, n = abs(int(k)), int(n)
+    if k == 0:
+        return 1.0
+    if k > n:
+        return 0.0                         # the hard impossibility
+    if n <= exact_limit:
+        ge = sum(math.comb(n, u) for u in range((n + k + 1) // 2, n + 1))
+        eq = math.comb(n, (n + k) // 2) if (n + k) % 2 == 0 else 0
+        return (2 * ge - eq) / (1 << n)    # integers throughout, divided once at the end
+    return min(2.0 * pf.norm_cdf(-k / math.sqrt(n)), 1.0)
+
+
+def rw_ends_above(n: int, k: int = 0, exact_limit: int = EXACT_MAX_STEPS) -> float:
+    """P(the walk finishes strictly above +k). Exact integers up to `exact_limit`, normal above."""
+    n, k = int(n), int(k)
+    if n <= exact_limit:
+        lo = (n + k) // 2 + 1
+        return sum(math.comb(n, u) for u in range(max(lo, 0), n + 1)) / (1 << n)
+    return 1.0 - pf.norm_cdf(k / math.sqrt(n))
+
+
+def exact_step_contract(step_bps: float, ticks: int, barrier_bps: float) -> Dict:
+    """Prices a barrier contract on a fixed-step walk exactly, and says how far it could possibly travel."""
+    k = barrier_bps / step_bps
+    k_up = math.ceil(k - 1e-12)            # the barrier is crossed once the walk reaches this many steps
+    reach = rw_reaches(ticks, k_up)
+    return {"steps_to_barrier": k, "steps_needed": k_up, "max_reach_bps": ticks * step_bps,
+            "exact": ticks <= EXACT_MAX_STEPS,
+            "p_touch": reach, "p_no_touch": 1.0 - reach,
+            "p_higher": rw_ends_above(ticks, 0),
+            "impossible": k_up > ticks,
+            "fair_payout_touch": pf.fair_payout(reach) if reach > 0 else float("inf"),
+            "fair_payout_no_touch": pf.fair_payout(1.0 - reach) if reach < 1 else 1.0}
+
+
+def format_step(rows: List[Dict], step_bps: float, symbol: str) -> str:
+    L = [f"EXACT PRICING ON A FIXED-STEP WALK   {symbol}", "",
+         f"Every tick moves exactly {step_bps:.4f} bps, up or down. So after N ticks the price cannot have",
+         f"moved more than N x {step_bps:.4f} bps, and barrier probabilities are combinatorics rather than",
+         "a model. These are exact numbers, not simulations.", "",
+         "ticks  barrier   steps needed   furthest possible   P(touch)     fair touch   fair no-touch"]
+    if any(not r["exact"] for r in rows):
+        L.insert(5, f"Rows over {EXACT_MAX_STEPS} ticks use the Brownian limit rather than exact integers "
+                    f"and are marked ~.")
+    def payout(x: float) -> str:
+        """Readable at any magnitude: an effectively-never contract needs no twenty-eight-digit price."""
+        if not math.isfinite(x):
+            return "never"
+        return f"{x:.3f}" if x < 1e6 else f"{x:.1e}"
+
+    for r in rows:
+        touch = "never" if r["impossible"] else payout(r["fair_payout_touch"])
+        L.append(f"{r['ticks']:>5}  {r['barrier_bps']:>6.1f}   {r['steps_needed']:>12}   "
+                 f"{r['max_reach_bps']:>15.1f}   {r['p_touch']:>10.6f}   {touch:>11}   "
+                 f"{r['fair_payout_no_touch']:>12.4f}"
+                 + ("   IMPOSSIBLE" if r["impossible"] else ("" if r["exact"] else "   ~")))
+    imp = [r for r in rows if r["impossible"]]
+    L.append("")
+    if imp:
+        L += [f"{len(imp)} of {len(rows)} barriers CANNOT be reached in the time allowed.", "",
+              "A touch contract on one of those can never pay, so its fair price is zero. A no-touch contract",
+              "on one of those is a certainty, so its fair payout is exactly 1.0000 and any payout above that",
+              "is a riskless profit. This is the strongest form a mispricing can take, and it needs no model",
+              "and no forecast at all - only arithmetic against the step size.", "",
+              "The obvious caveat: Deriv may well refuse to quote an unreachable barrier, or quote it at 1.0000.",
+              "That is exactly what the live check settles. Fetch quotes for these first:"]
+        for r in imp[:8]:
+            L.append(f"  {r['ticks']} ticks, barrier {r['barrier_bps']:.1f} bps "
+                     f"(needs {r['steps_needed']} steps, only {r['ticks']} available)")
+    else:
+        L += ["Every barrier tested is reachable, so there are no certainties here. The exact probabilities",
+              "above are still worth comparing against Deriv's quotes, since a diffusion pricer would get",
+              "them wrong near the step boundaries."]
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- two models, same contract
+
+def mc_jump(j: Dict, ticks: int, barrier_bps: float, sims: int = 40000, seed: int = 61) -> Dict:
+    """Prices by simulating the measured jump process. Path-dependent, so touch is tracked tick by tick."""
+    rng = np.random.default_rng(seed)
+    spike = rng.random((sims, ticks)) < j["rate"]
+    quiet = rng.normal(j["drift_bps"], j["quiet_sd_bps"], (sims, ticks))
+    jumps = rng.normal(j["spike_mean_bps"], max(j["spike_sd_bps"], 1e-9), (sims, ticks))
+    r = np.where(spike, jumps, quiet) / 1e4
+    path = np.cumsum(np.log1p(r), axis=1) * 1e4           # log points, in bps
+    b = abs(barrier_bps)
+    return {"p_touch_up": float((path.max(axis=1) >= b).mean()),
+            "p_touch_down": float((path.min(axis=1) <= -b).mean()),
+            "p_higher": float((path[:, -1] > 0).mean()),
+            "p_stays_in": float(((path.max(axis=1) < b) & (path.min(axis=1) > -b)).mean()),
+            "model": "jump"}
+
+
+def mc_diffusion(vol_annual: float, ticks: int, tick_sec: float, barrier_bps: float,
+                 sims: int = 40000, seed: int = 61) -> Dict:
+    """The same contract under constant volatility: what a generic pricer would say."""
+    rng = np.random.default_rng(seed)
+    per = vol_annual * math.sqrt(tick_sec / pf.YEAR_SECONDS)
+    r = rng.normal(-0.5 * per * per, per, (sims, ticks))
+    path = np.cumsum(r, axis=1) * 1e4
+    b = abs(barrier_bps)
+    return {"p_touch_up": float((path.max(axis=1) >= b).mean()),
+            "p_touch_down": float((path.min(axis=1) <= -b).mean()),
+            "p_higher": float((path[:, -1] > 0).mean()),
+            "p_stays_in": float(((path.max(axis=1) < b) & (path.min(axis=1) > -b)).mean()),
+            "model": "diffusion"}
+
+
+def matched_vol(j: Dict, tick_sec: float) -> float:
+    """The constant volatility a diffusion pricer would infer from the same tick history.
+
+    Matching total variance is what any volatility estimator does, and it is exactly the step that throws
+    away the jump structure. Both models then agree on variance and disagree on barrier probabilities, which
+    isolates the shape of the process as the only difference between them."""
+    var_per_tick = (j["rate"] * (j["spike_mean_bps"] ** 2 + j["spike_sd_bps"] ** 2)
+                    + (1 - j["rate"]) * (j["drift_bps"] ** 2 + j["quiet_sd_bps"] ** 2)) / 1e8
+    mean_per_tick = (j["rate"] * j["spike_mean_bps"] + (1 - j["rate"]) * j["drift_bps"]) / 1e4
+    return math.sqrt(max(var_per_tick - mean_per_tick ** 2, 0.0)) * math.sqrt(pf.YEAR_SECONDS / tick_sec)
+
+
+def compare_models(j: Dict, ticks: int, barrier_bps: float, tick_sec: float = 1.0,
+                   sims: int = 40000) -> Dict:
+    """Both models on one contract, with the gap that using the wrong one produces."""
+    vol = matched_vol(j, tick_sec)
+    jp, df = mc_jump(j, ticks, barrier_bps, sims), mc_diffusion(vol, ticks, tick_sec, barrier_bps, sims)
+    out = {"ticks": ticks, "barrier_bps": barrier_bps, "matched_vol": vol, "jump": jp, "diffusion": df,
+           "gaps": {}}
+    for k in ("p_touch_up", "p_touch_down", "p_higher", "p_stays_in"):
+        out["gaps"][k] = jp[k] - df[k]
+    worst = max(out["gaps"], key=lambda k: abs(out["gaps"][k]))
+    out["largest_gap"] = worst
+    out["largest_gap_size"] = out["gaps"][worst]
+    # A probability gap turns into a payout gap: what the two models say the contract is worth
+    out["fair_payout_jump"] = {k: pf.fair_payout(jp[k]) for k in out["gaps"] if jp[k] > 0}
+    out["fair_payout_diffusion"] = {k: pf.fair_payout(df[k]) for k in out["gaps"] if df[k] > 0}
+    return out
+
+
+def format_models(rows: List[Dict], j: Dict, symbol: str) -> str:
+    L = [f"TWO MODELS, ONE CONTRACT MENU   {symbol}", "",
+         f"Measured from {j['ticks']:,} ticks: a spike every {j['every']:.0f} ticks, "
+         f"average {j['spike_mean_bps']:+.1f} bps,",
+         f"drift {j['drift_bps']:+.4f} bps per quiet tick, gross mean {j['gross_mean_bps']:+.4f} bps "
+         f"(zero, as expected).", "",
+         f"Both models carry the same total variance, so the ONLY difference between them is the shape of the",
+         f"process. Equivalent constant volatility: {rows[0]['matched_vol'] * 100:.1f}% a year.", "",
+         "ticks  barrier   contract         jump    diffusion   gap   fair payout (jump / diffusion)"]
+    for r in rows:
+        for k, label in (("p_touch_up", "touch up"), ("p_touch_down", "touch down"),
+                         ("p_stays_in", "stays inside"), ("p_higher", "ends higher")):
+            jv, dv, g = r["jump"][k], r["diffusion"][k], r["gaps"][k]
+            pay = ""
+            if jv > 0.001 and dv > 0.001:
+                pay = f"{pf.fair_payout(jv):>8.3f} / {pf.fair_payout(dv):>8.3f}"
+            star = "  <<<" if abs(g) > 0.05 else ""
+            L.append(f"{r['ticks']:>5}  {r['barrier_bps']:>6.0f}   {label:<15} {jv:>6.3f}   "
+                     f"{dv:>8.3f}  {g:>+6.3f}   {pay}{star}")
+    big = [r for r in rows if abs(r["largest_gap_size"]) > 0.05]
+    L.append("")
+    if big:
+        L += ["WHERE THE MODELS DISAGREE MOST (marked <<<)", "",
+              "These are the contracts where pricing with the wrong model is most expensive. That is where a",
+              "mispricing can hide, and it is the only part of the menu worth fetching live quotes for.",
+              "Compare the fair payouts: if Deriv's quote sits near the diffusion column while the underlying",
+              "actually jumps, the gap is an edge with no view on direction in it.", ""]
+        for r in big:
+            L.append(f"  {r['ticks']} ticks, barrier {r['barrier_bps']:.0f} bps: {r['largest_gap']} differs by "
+                     f"{r['largest_gap_size']:+.3f}")
+    else:
+        L += ["The two models agree everywhere tested, to within 5 percentage points. On this contract grid the",
+              "jump structure does not change the fair price enough to create a mispricing, whatever model",
+              "Deriv uses. Widen the grid before concluding; a barrier near one spike's size is where the",
+              "difference should be largest."]
+    L += ["", "Both columns are simulated from the measured process, so they inherit its sampling error.",
+          "Treat a gap under about 0.01 as noise, and re-run with more simulations before acting on one."]
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- live menu
+
+def api(request: Dict, url: Optional[str] = None, timeout: int = 25) -> Dict:
+    try:
+        import websockets
+    except ImportError:
+        raise SystemExit("pip install --user websockets")
+    url = url or os.environ.get("TIMI_DERIV_URL") or DEFAULT_URL
+
+    async def go() -> Dict:
+        async with websockets.connect(url, open_timeout=timeout, close_timeout=5) as ws:
+            await ws.send(json.dumps(request))
+            for _ in range(12):
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                if msg.get("error"):
+                    raise RuntimeError(msg["error"].get("message", "refused"))
+                if msg.get("msg_type") not in (None, "ping"):
+                    return msg
+        raise RuntimeError("no reply")
+
+    return asyncio.run(go())
+
+
+def list_contracts(symbol: str, url: Optional[str] = None) -> List[Dict]:
+    """Everything Deriv will sell on this symbol, with its barrier and duration limits.
+
+    This is the search space. A market maker quoting dozens of contract types across fifty indices,
+    continuously, is pricing a great many things, and they do not all have to be right."""
+    for field in ("underlying_symbol", "symbol"):
+        try:
+            msg = api({"contracts_for": symbol, field: symbol}, url)
+        except RuntimeError:
+            continue
+        body = msg.get("contracts_for") or {}
+        rows = body.get("available") or []
+        if rows:
+            return rows
+    raise RuntimeError(f"no contract list for {symbol}; check the code with symbols.py")
+
+
+def format_contracts(rows: List[Dict], symbol: str) -> str:
+    by: Dict[str, List[Dict]] = {}
+    for c in rows:
+        by.setdefault(c.get("contract_category_display") or c.get("contract_category") or "other", []).append(c)
+    L = [f"CONTRACT MENU  {symbol}   {len(rows)} entries", ""]
+    for cat, items in sorted(by.items()):
+        kinds = sorted({c.get("contract_display") or c.get("contract_type", "?") for c in items})
+        durs = sorted({f"{c.get('min_contract_duration', '?')}-{c.get('max_contract_duration', '?')}"
+                       for c in items})
+        barr = sorted({str(c.get("barrier_category")) for c in items if c.get("barrier_category")})
+        L += [f"{cat}  ({len(items)})",
+              f"  types: {', '.join(kinds)[:110]}",
+              f"  durations: {', '.join(durs)[:90]}"]
+        if barr:
+            L.append(f"  barriers: {', '.join(barr)[:90]}")
+        L.append("")
+    L += ["Each category is priced by its own formula. The ones with barriers are where a jump process and a",
+          "diffusion disagree, so those are the ones to price both ways first."]
+    return "\n".join(L)
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("models", "list", "scan", "step"):
+        s = sub.add_parser(name)
+        s.add_argument("--symbol", default="BOOM500")
+        s.add_argument("--pages", type=int, default=40)
+        s.add_argument("--sims", type=int, default=40000)
+        s.add_argument("--mult", type=float, default=8.0)
+        s.add_argument("--tick-seconds", type=float, default=1.0)
+        s.add_argument("--ticks", default="60,300,900")
+        s.add_argument("--barriers", default="10,25,50,100")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "step":
+        from analysis_checker import predictability as prd
+        from analysis_checker import tick_scalp as ts
+        print(f"{a.symbol}: loading {a.pages} pages of ticks ...", flush=True)
+        p = ts.load_ticks(a.symbol, a.pages)["p"]
+        sd = prd.step_size(p)
+        if not sd.get("deterministic"):
+            raise SystemExit(f"{a.symbol} does not move in fixed steps "
+                             f"({sd.get('distinct_sizes', '?')} distinct sizes); use the models command instead")
+        rows = []
+        for t in [int(x) for x in a.ticks.split(",")]:
+            for b in [float(x) for x in a.barriers.split(",")]:
+                r = exact_step_contract(sd["step_bps"], t, b)
+                r.update({"ticks": t, "barrier_bps": b})
+                rows.append(r)
+        print()
+        print(format_step(rows, sd["step_bps"], a.symbol))
+        return
+    if a.cmd == "list":
+        print(format_contracts(list_contracts(a.symbol), a.symbol))
+        return
+
+    from analysis_checker import tick_scalp as ts
+    from analysis_checker import trials
+    print(f"{a.symbol}: loading {a.pages} pages of ticks ...", flush=True)
+    j = fit_jump(ts.load_ticks(a.symbol, a.pages)["p"], a.mult)
+    rows = []
+    for t in [int(x) for x in a.ticks.split(",")]:
+        for b in [float(x) for x in a.barriers.split(",")]:
+            rows.append(compare_models(j, t, b, a.tick_seconds, a.sims))
+            print(f"  {t} ticks, barrier {b:.0f} bps done", flush=True)
+    trials.record(f"contract models {a.symbol}", len(rows))
+    print()
+    print(format_models(rows, j, a.symbol))
+    if a.cmd == "scan":
+        print("\nLive menu:")
+        try:
+            print(format_contracts(list_contracts(a.symbol), a.symbol))
+        except Exception as e:
+            print(f"  could not fetch it ({str(e)[:100]})")
+
+
+if __name__ == "__main__":
+    main()

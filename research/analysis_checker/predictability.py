@@ -105,6 +105,26 @@ def vol_level(r: np.ndarray, symbol: str, published: Optional[float] = None) -> 
             "ratio": (ann / pub) if pub else float("nan"), "tick_seconds": sec}
 
 
+def step_size(prices: Sequence[float], tol: float = 1e-6) -> Dict:
+    """Is the absolute tick move a fixed constant? For Step Index it is, and that changes everything.
+
+    A near-perfect R-squared in vol_memory can mean two completely different things: volatility that
+    clusters, or an absolute move that is DETERMINISTIC. The second is far stronger and needs a different
+    pricing model, so it has to be told apart rather than labelled as clustering. Step Index moves by exactly
+    0.1 each tick, which makes it a simple symmetric random walk with a known step, not a diffusion."""
+    p = np.asarray(prices, float)
+    d = np.abs(np.diff(p))
+    d = d[d > 0]
+    if len(d) < 100:
+        return {"deterministic": False, "reason": "too few moves"}
+    uniq = np.unique(np.round(d, 6))
+    med = float(np.median(d))
+    share = float((np.abs(d - med) < tol).mean())
+    return {"deterministic": share > 0.98, "step": med, "share_at_step": share,
+            "distinct_sizes": int(len(uniq)),
+            "step_bps": med / float(np.median(p)) * 1e4}
+
+
 def vol_memory(r: np.ndarray, window: int = 60, sims: int = 400, seed: int = 53) -> Dict:
     """R-squared of |return| on the trailing mean |return|.
 
@@ -202,6 +222,7 @@ def audit(prices: Sequence[float], symbol: str, lags: int = 5, vol_window: int =
     out: Dict = {"symbol": symbol, "ticks": len(prices), "errors": {}}
     for key, fn in (("direction", lambda: direction_r2(r, lags, sims)),
                     ("vol_level", lambda: vol_level(r, symbol)),
+                    ("step", lambda: step_size(prices)),
                     ("vol_memory", lambda: vol_memory(r, vol_window, sims)),
                     ("range", lambda: range_calibration(prices, symbol, horizon)),
                     ("events", lambda: event_profile(r, symbol))):
@@ -229,6 +250,15 @@ def format_audit(r: Dict) -> str:
               f"against {pub}{ratio}",
               "               Knowable to several decimals and constant by construction. The most precisely"
               "\n               predictable quantity in any market you have access to.", ""]
+    st = r.get("step")
+    if st and st.get("deterministic"):
+        L += [f"STEP SIZE      every move is exactly {st['step']:.6g} price units "
+              f"({st['step_bps']:.4f} bps), on {st['share_at_step'] * 100:.1f}% of ticks",
+              f"               {st['distinct_sizes']} distinct sizes seen. This is NOT a diffusion: it is a "
+              f"symmetric random walk",
+              "               with a known step, so after N ticks the price cannot have moved more than",
+              f"               N x {st['step_bps']:.4f} bps. Barrier probabilities are exact combinatorics, and",
+              "               some barriers are reachable with probability exactly zero.", ""]
     m = r.get("vol_memory")
     if m:
         L += [f"VOL MEMORY     R2 = {m['r2']:.5f} on a {m['window']}-tick trailing average, "
@@ -236,6 +266,9 @@ def format_audit(r: Dict) -> str:
               "               " + ("Volatility clusters here, so the volatility LEVEL is predictable even"
                                    " though\n               direction is not. That is the property the"
                                    " switching families are built on."
+                                   if m["significant"] and not (st or {}).get("deterministic") else
+                                   "Driven by the fixed step size above, not by clustering: a constant"
+                                   " absolute move is\n               predicted perfectly by its own average."
                                    if m["significant"] else
                                    "No clustering: constant volatility, as specified. Absolute returns are"
                                    " independent."), ""]

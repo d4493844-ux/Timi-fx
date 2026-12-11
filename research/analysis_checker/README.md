@@ -243,3 +243,37 @@ Volatility memory is the discriminator between families: zero for a constant-vol
 A permutation test with `sims` draws cannot return a p-value below `1/(sims+1)`, so a hardcoded 0.01 threshold is unreachable below about 100 simulations. This was a live bug: an R-squared of 0.39 against a chance level of 0.00005 was reported as "no clustering" purely because the run used 60 simulations. `significant()` now clears `max(alpha, 1.5/(sims+1))`, the floor is printed next to every p-value, and a test asserts an overwhelming effect is found at 60, 200 and 500 simulations alike.
 
     python3 research/analysis_checker/predictability.py --symbols R_100,BOOM500,1HZ100V --pages 40
+
+## Contract scanner (v15)
+
+`contract_scan.py` prices Deriv's contract menu two ways and reports where the two disagree.
+
+The index itself cannot be traded profitably — the mean is zero, and that is arithmetic. But a contract's fair value depends on the whole distribution, not just its mean, and the distribution is published. So every contract has a computable fair price.
+
+The reason to expect a gap: **Boom and Crash are jump processes. The volatility indices are diffusions.** Barrier mathematics for the two is not approximately the same:
+
+- diffusion: `P(touch b)` from the reflection principle on Brownian motion
+- jump: `P(touch b)` is essentially `P(at least one spike arrives) = 1 - (1-rate)^N`
+
+`fit_jump` measures the spike rate, spike size and inter-spike drift from tick history (the drift is what makes the mean zero and it is published nowhere). `matched_vol` then derives the constant volatility a generic estimator would infer from the same data, so **both models carry identical total variance and differ only in the shape of the process** — a test asserts exactly that, and another asserts the two models agree to within 3 points on an actual diffusion.
+
+On a simulated Boom 500 the gaps reach 50 percentage points of probability. The largest is Rise/Fall: over 60 ticks the jump model says the price ends higher 10.6% of the time, the diffusion model says 50.3%. Over a window that short you expect 0.12 spikes, so the price usually just drifts down. Correct payouts would be 1.119x for Fall and 9.434x for Rise, not anything near even money.
+
+    python3 research/analysis_checker/contract_scan.py models --symbol BOOM500 --pages 40
+    python3 research/analysis_checker/contract_scan.py list --symbol BOOM500
+
+Both columns are simulated, so they carry sampling error; the report says to treat a gap under 0.01 as noise. `list` fetches the live `contracts_for` menu, which is the search space: a market maker quoting dozens of contract types across fifty indices continuously is pricing a great many things, and they do not all have to be right.
+
+### Exact pricing on a fixed-step walk
+
+`predictability.py` now separates two things a near-perfect volatility-memory R-squared can mean: volatility that **clusters**, or an absolute move that is **deterministic**. The second is much stronger and needs a different pricing model. On stpRNG the measurement is R-squared 0.995, and `step_size` identifies why: every tick moves by exactly 0.1, which at a price of 7,307 is 0.1368 bps — matching the measured per-tick volatility exactly.
+
+So Step Index is not a diffusion. It is a **simple symmetric random walk with a known step**, and that makes barrier probabilities exact combinatorics:
+
+    P(max >= k within n steps) = 2 P(S_n >= k) - P(S_n = k)
+
+`rw_reaches` computes this in exact integer arithmetic (verified against brute-force enumeration of every path for n up to 12, all k) and falls back to the Brownian limit above 2,000 steps, with the handover checked for agreement. Integers throughout, divided once at the end, so no overflow at 50,000 steps.
+
+The case that needs no arithmetic is the valuable one: **after N ticks the price cannot have moved more than N x 0.1368 bps.** A 10 bps barrier is 74 steps away, so over 60 ticks the touch probability is exactly zero — not small, zero. A touch contract there can never pay; a no-touch contract there is a certainty with a fair payout of exactly 1.0000, and any payout above that is riskless. No diffusion model ever returns an exact zero, which is precisely why using the wrong model on this instrument is expensive.
+
+    python3 research/analysis_checker/contract_scan.py step --symbol stpRNG --pages 40
