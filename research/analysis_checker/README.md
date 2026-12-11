@@ -227,3 +227,19 @@ So Rise is structurally the worse side, by an amount that grows with volatility 
 
     python3 research/analysis_checker/symbols.py --structured
     python3 research/analysis_checker/symbols.py --grep "drift|trek|skew|dex"
+
+## Predictability measurement (v14)
+
+`predictability.py` answers "what IS predictable here" with measurements rather than assumptions, then answers the different question that decides whether it matters: does knowing it convert into expectancy?
+
+Six properties: direction (in-sample R-squared from recent returns, deliberately an upper bound), volatility level against the published figure, volatility memory (whether the level itself persists), range calibration (how often the move stays inside the band the specification predicts), event rate and event direction against the published spec.
+
+The answer that falls out is a single distinction. Everything predictable about these instruments describes the **distribution** of future prices, and the distribution is centred on today's price because they are martingales. A distribution known perfectly still has a mean of zero, so trading the index cannot harvest it. It becomes money only against something whose **price** depends on that distribution, where the edge is the gap between the true probability and what you are charged. That is `payoff.py`, and it needs no forecast.
+
+Volatility memory is the discriminator between families: zero for a constant-volatility index, strongly positive for a switching one. A test plants exactly that case and asserts direction stays unpredictable while the volatility level does not.
+
+### The p-value floor
+
+A permutation test with `sims` draws cannot return a p-value below `1/(sims+1)`, so a hardcoded 0.01 threshold is unreachable below about 100 simulations. This was a live bug: an R-squared of 0.39 against a chance level of 0.00005 was reported as "no clustering" purely because the run used 60 simulations. `significant()` now clears `max(alpha, 1.5/(sims+1))`, the floor is printed next to every p-value, and a test asserts an overwhelming effect is found at 60, 200 and 500 simulations alike.
+
+    python3 research/analysis_checker/predictability.py --symbols R_100,BOOM500,1HZ100V --pages 40
