@@ -179,15 +179,16 @@ def pick_threshold(scores: Sequence[float], target_exceed: int = 300) -> float:
 
 
 def evt_bound(scores: Sequence[float], coverage: float = 0.999, threshold_q: Optional[float] = None,
-              target_exceed: int = 300, sims: int = 400, seed: int = 23, stability: bool = True) -> Dict:
+              target_exceed: int = 300, sims: int = 400, seed: int = 23, stability: bool = True,
+              min_n: int = 200) -> Dict:
     """Peaks-over-threshold bound, with a bootstrap confidence interval and a threshold-stability check.
 
     Size from `ci_high`, not `bound_bps`: the point estimate is the middle of a range and the tail is where the
     data is thinnest. If `threshold_spread` is large the fit is not trustworthy at all, whatever the CI says."""
     s = np.asarray(scores, float)
     s = s[np.isfinite(s)]
-    if len(s) < 200:
-        raise ValueError("need at least 200 observations for a tail fit")
+    if len(s) < min_n:
+        raise ValueError(f"need at least {min_n} observations for a tail fit, have {len(s)}")
     u = float(np.quantile(s, threshold_q)) if threshold_q is not None else pick_threshold(s, target_exceed)
     exc = s[s > u] - u
     if len(exc) < 15:
@@ -220,10 +221,20 @@ def evt_bound(scores: Sequence[float], coverage: float = 0.999, threshold_q: Opt
                 alt.append((r["n_exceedances"], r["bound_bps"], r["xi"]))
             except Exception:
                 continue
-        vals = [b for _, b, _ in alt if np.isfinite(b)]
-        out["threshold_scan"] = alt
-        out["threshold_spread"] = float(max(vals) / max(min(vals), 1e-9)) if len(vals) > 1 else float("nan")
-        out["stable"] = bool(np.isfinite(out["threshold_spread"]) and out["threshold_spread"] < 1.5)
+        seen, uniq = set(), []
+        for n_exc, b, x in alt:                     # the floor in pick_threshold can clamp several scans to one
+            if n_exc not in seen and np.isfinite(b):
+                seen.add(n_exc)
+                uniq.append((n_exc, b, x))
+        vals = [b for _, b, _ in uniq]
+        out["threshold_scan"] = uniq
+        out["distinct_fits"] = len(uniq)
+        if len(vals) > 1:
+            out["threshold_spread"] = float(max(vals) / max(min(vals), 1e-9))
+            out["stable"] = bool(out["threshold_spread"] < 1.5)
+        else:
+            out["threshold_spread"] = float("nan")
+            out["stable"] = None                    # not stable, not unstable: untested
     return out
 
 
@@ -277,6 +288,30 @@ def quantile_bound(scores: Sequence[float], feature: Sequence[float], coverage: 
             "positive_only": positive_only, "adverse_rate": rate}
 
 
+def conditional_bound(scores: Sequence[float], coverage: float = 0.99, sims: int = 300) -> Dict:
+    """How big is the adverse move GIVEN that one happens.
+
+    On Boom and Crash a short sees nothing on about 99.8% of ticks, so an unconditional 99.9% quantile lands
+    in the small end of the spike distribution and understates what a spike costs. Sizing has to survive the
+    spike that actually arrives, so the honest question is conditional on arrival. Conformal on the positive
+    moves alone answers it with a guarantee; EVT on the same set extrapolates past the largest seen."""
+    s = np.asarray(scores, float)
+    pos = s[np.isfinite(s) & (s > 0)]
+    out: Dict = {"n_adverse": len(pos), "adverse_rate": float((s > 0).mean()),
+                 "observed_max": float(pos.max()) if len(pos) else float("nan"), "coverage": coverage}
+    if len(pos) < 20:
+        out["note"] = f"only {len(pos)} adverse moves; fetch more tick history"
+        return out
+    out["conformal"] = conformal_bound(pos, coverage)
+    out["max_coverage"] = len(pos) / (len(pos) + 1.0)
+    try:
+        out["evt"] = evt_bound(pos, coverage, target_exceed=max(30, len(pos) // 3), sims=sims, min_n=120)
+        out["evt_thin"] = len(pos) < 300
+    except Exception as e:
+        out["evt_error"] = str(e)[:90]
+    return out
+
+
 # ---------------------------------------------------------------- combine
 
 def combined_bound(prices: Sequence[float], horizon: int = 1, side: str = "short", coverage: float = 0.999,
@@ -292,21 +327,37 @@ def combined_bound(prices: Sequence[float], horizon: int = 1, side: str = "short
     for name, fn in (("conformal", lambda: conformal_bound(s, coverage)),
                      ("evt", lambda: evt_bound(s, evt_coverage, sims=sims)),
                      ("bucketed", lambda: bucketed_conformal(s, vol, coverage)),
-                     ("quantile", lambda: quantile_bound(s, vol, min(coverage, 0.99)))):
+                     ("quantile", lambda: quantile_bound(s, vol, min(coverage, 0.99))),
+                     ("conditional", lambda: conditional_bound(s, min(coverage, 0.99), sims))):
         try:
             out[name] = fn()
         except Exception as e:
             out["errors"][name] = str(e)[:90]
-    cands = {}
-    if "conformal" in out and np.isfinite(out["conformal"]["bound_bps"]):
+    cands: Dict[str, float] = {}
+    in_mass = out["coverage_in_point_mass"]
+    if not in_mass and "conformal" in out and np.isfinite(out["conformal"]["bound_bps"]):
         cands["conformal"] = out["conformal"]["bound_bps"]
-    if "evt" in out and np.isfinite(out["evt"].get("ci_high", np.nan)):
-        key = "evt (upper CI)" if out["evt"].get("stable", True) else "evt (upper CI, UNSTABLE fit)"
-        cands[key] = out["evt"]["ci_high"]
-    if "bucketed" in out and np.isfinite(out["bucketed"]["worst_bucket_bps"]):
+    if not in_mass and "bucketed" in out and np.isfinite(out["bucketed"]["worst_bucket_bps"]):
         cands["bucketed conformal"] = out["bucketed"]["worst_bucket_bps"]
-    if "quantile" in out:
-        cands["quantile at high vol"] = out["quantile"]["bound_at_high_vol_bps"]
+    if "evt" in out and np.isfinite(out["evt"].get("ci_high", np.nan)):
+        st = out["evt"].get("stable")
+        cands["evt (upper CI)" if st else ("evt (upper CI, UNTESTED fit)" if st is None
+                                           else "evt (upper CI, UNSTABLE fit)")] = out["evt"]["ci_high"]
+    q = out.get("quantile")
+    if q and q["n"] >= 300 and q["slope_per_vol_bps"] >= 0:
+        cands["quantile at high vol"] = q["bound_at_high_vol_bps"]
+    elif q:
+        out["quantile_rejected"] = (f"{q['n']} points" if q["n"] < 300 else "") + \
+                                   (" and " if q["n"] < 300 and q["slope_per_vol_bps"] < 0 else "") + \
+                                   ("a negative volatility slope, which contradicts the mechanism"
+                                    if q["slope_per_vol_bps"] < 0 else "")
+    c = out.get("conditional", {})
+    if c.get("conformal") and np.isfinite(c["conformal"]["bound_bps"]):
+        cands["conformal, given a spike hits"] = c["conformal"]["bound_bps"]
+    if c.get("evt") and np.isfinite(c["evt"].get("ci_high", np.nan)):
+        cands["evt upper CI, given a spike hits"] = c["evt"]["ci_high"]
+    if c.get("evt") and c["evt"].get("hard_ceiling_bps"):
+        cands["fitted hard ceiling"] = c["evt"]["hard_ceiling_bps"]
     out["candidates_bps"] = cands
     if cands:
         src = max(cands, key=lambda k: cands[k])
@@ -340,11 +391,15 @@ def format_bound(r: Dict, symbol: str = "") -> str:
         L += [f"EVT  {e['coverage'] * 100:.2f}% bound: {e['bound_bps']:.1f} bps, 95% CI [{e['ci_low']:.1f}, {e['ci_high']:.1f}]",
               f"  Fitted above {e['threshold_bps']:.1f} bps on {e['n_exceedances']:,} exceedances. {shape}.",
               f"  This is the only figure here that can exceed what has been seen. Size from the upper CI, {e['ci_high']:.1f} bps."]
-        if "threshold_spread" in e:
-            scan = ", ".join(f"{n} exc -> {b:.0f}" for n, b, _ in e.get("threshold_scan", []) if np.isfinite(b))
-            L += [f"  Threshold scan ({scan}): spread {e['threshold_spread']:.2f}x. "
-                  + ("Stable, so the fit is usable." if e.get("stable")
-                     else "NOT STABLE: the answer depends on where the threshold is put, so treat it as an order of magnitude only.")]
+        if "threshold_scan" in e:
+            scan = ", ".join(f"{n} exc -> {b:.1f}" for n, b, _ in e["threshold_scan"] if np.isfinite(b))
+            if e.get("stable") is None:
+                L.append(f"  Threshold scan: only one distinct fit was possible ({scan}), so stability was NOT TESTED. "
+                         f"That is not the same as stable.")
+            else:
+                L.append(f"  Threshold scan ({scan}): spread {e['threshold_spread']:.2f}x. "
+                         + ("Stable, so the fit is usable." if e["stable"]
+                            else "NOT STABLE: the answer moves with the threshold, so read it as an order of magnitude."))
         L.append("")
     b = r.get("bucketed")
     if b:
@@ -362,8 +417,37 @@ def format_bound(r: Dict, symbol: str = "") -> str:
               f"{q['bound_at_high_vol_bps']:.1f} bps",
               f"  achieved hit rate {q['hit_rate'] * 100:.1f}% against a {q['target_hit_rate'] * 100:.1f}% target"
               + ("  (under target: treat as indicative)" if q["hit_rate"] < q["target_hit_rate"] - 0.02 else ""), ""]
+    c = r.get("conditional")
+    if c and c.get("n_adverse", 0) >= 20:
+        L += [f"GIVEN A SPIKE HITS YOU  ({c['n_adverse']:,} adverse moves out of {r['n']:,} ticks, "
+              f"1 in {1 / max(c['adverse_rate'], 1e-12):.0f})",
+              "  This is the number that matters for sizing: an unconditional quantile is dominated by the ticks",
+              "  where nothing happened, so it understates the move you are actually exposed to.",
+              f"  conformal at {c['coverage'] * 100:.0f}% of spikes: {c['conformal']['bound_bps']:.1f} bps "
+              f"(highest coverage reachable with {c['n_adverse']:,} spikes is {c['max_coverage'] * 100:.2f}%)"]
+        if c.get("evt"):
+            e2 = c["evt"]
+            L.append(f"  EVT on the spikes: {e2['bound_bps']:.1f} bps, 95% CI [{e2['ci_low']:.1f}, {e2['ci_high']:.1f}]"
+                     + (f", fitted hard ceiling {e2['hard_ceiling_bps']:.1f} bps" if e2.get("hard_ceiling_bps") else ""))
+            if c.get("evt_thin"):
+                L.append("  Thin: under 300 spikes, so this fit is indicative. More tick history would firm it up.")
+        elif c.get("evt_error"):
+            L.append(f"  EVT on the spikes: skipped ({c['evt_error']})")
+        if c["conformal"]["bound_bps"] >= c["observed_max"] - 1e-9:
+            L.append(f"  The conformal figure has hit its ceiling: at {c['n_adverse']:,} spikes the {c['coverage'] * 100:.0f}% "
+                     f"bound IS the largest spike seen, so it cannot tell you about anything worse.")
+        need = int(np.ceil(1.0 / max(c["adverse_rate"], 1e-12) * 600 / 2000))
+        L += [f"  For a firmer answer fetch about {max(need, 1)}x more tick history (--pages), which would give "
+              f"roughly 600 spikes.", ""]
+    elif c:
+        L += [f"GIVEN A SPIKE HITS YOU: {c.get('note', 'not available')}", ""]
+    if "quantile_rejected" in r:
+        L += [f"Quantile regression EXCLUDED from the recommendation: {r['quantile_rejected']}.", ""]
     for k, v in r.get("errors", {}).items():
         L.append(f"  {k}: skipped ({v})")
+    if r.get("candidates_bps"):
+        L += ["", "CANDIDATES"] + [f"  {k:<36} {v:>8.1f} bps" for k, v in
+                                   sorted(r["candidates_bps"].items(), key=lambda kv: -kv[1])]
     if "recommended_bps" in r:
         L += ["", "RECOMMENDED BOUND FOR SIZING: "
                   f"{r['recommended_bps']:.1f} bps   (from {r['recommended_from']})",

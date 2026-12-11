@@ -116,4 +116,16 @@ Two things in here matter more than the methods. The **threshold is counted from
 
     python3 research/analysis_checker/drift_watch.py BOOM500 --pages 80
 
+### Conditional tail
+
+The number sizing needs is the adverse move **given a spike arrives**, not an unconditional quantile. On Boom 500 a short sees no adverse move on about 99.8% of ticks, so even a 99.9% unconditional quantile sits in the small end of the spike distribution and understates the exposure. `conditional_bound` applies conformal and EVT to the adverse moves alone, and the report leads with it.
+
+Three guards keep a bad number out of the recommendation: a stability scan clamped to a single fit reports `stable = None` (untested, not stable); a quantile regression with fewer than 300 points or a negative volatility slope is excluded and the reason printed; and bounds computed at a coverage level that sits inside the point mass of quiet ticks are dropped from the candidate list. Every candidate is listed with its value, so the recommendation can be checked rather than taken.
+
+### Two caps, not one
+
+Sizing to the spike gap answers only "can I survive one spike". It says nothing about the steady loss from a negative average trade, and on a bleeding strategy the bleed binds long before the tail does. Measuring the real Boom 500 gap at 25 bps instead of the guessed 120 bps raised the spike cap from 0.83x to 4.07x, and at 4.07x the account halves in 43 sessions from drift alone with a 100% chance of losing half.
+
+`bleed_exposure` solves for the largest exposure whose fractional-sizing half-life still meets a target (`--min-half-life`, in sessions, default 250), and the governor now enforces `min(spike cap, bleed cap)` and prints both with which one binds. A better tail measurement makes the spike cap looser, so without the second cap it would have made the advice worse.
+
 Neither module is a signal. They measure risk and detect changes in the generator.

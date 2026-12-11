@@ -95,7 +95,8 @@ class Governor(unittest.TestCase):
 
     def test_report_runs_and_stays_honest(self):
         txt = rg.report(boomish(), "BOOM500", 500, 60.0, trades=600, sims=200)
-        self.assertIn("SIZE CAP", txt)
+        self.assertIn("Size cap", txt)
+        self.assertIn("TWO CAPS", txt)
         self.assertIn("capital halves in", txt)
         self.assertIn("does not", txt)
         with self.assertRaises(ValueError):
@@ -105,6 +106,53 @@ class Governor(unittest.TestCase):
         for sym in ("BOOM500", "CRASH500", "JD25", "JD75"):
             self.assertIn(sym, rg.MEASURED_GAP_BPS)
             self.assertGreater(rg.MEASURED_GAP_BPS[sym], 20.0)
+
+
+class BleedCap(unittest.TestCase):
+    def test_solves_for_the_requested_half_life(self):
+        net = boomish()
+        for target in (2000.0, 5000.0, 20000.0):
+            f = rg.bleed_exposure(net, target)
+            self.assertAlmostEqual(rg.half_life(net, f), target, delta=target * 0.02)
+
+    def test_smaller_size_for_a_longer_life(self):
+        net = boomish()
+        self.assertGreater(rg.bleed_exposure(net, 2000.0), rg.bleed_exposure(net, 20000.0))
+
+    def test_a_winning_strategy_has_no_bleed_cap(self):
+        net = np.full(500, 0.0004)
+        self.assertEqual(rg.bleed_exposure(net, 1e6), 50.0)
+
+    def test_tail_injection_tightens_the_cap(self):
+        net = boomish()
+        self.assertLess(rg.bleed_exposure(net, 5000.0, tail_bps=60.0, tail_rate=0.01),
+                        rg.bleed_exposure(net, 5000.0))
+
+    def test_the_smaller_cap_is_the_one_used(self):
+        net = boomish()
+        # a tiny measured gap makes the spike cap generous, so the bleed must take over
+        txt = rg.report(net, "BOOM500", 20, 25.0, trades=600, sims=120, safety=1.0, min_half_life_sessions=250)
+        self.assertIn("THE BLEED BINDS", txt)
+        self.assertIn("The spike is not what ruins you here", txt)
+        # with a POSITIVE average trade there is no bleed to cap, so the spike has to be the binding one
+        rng = np.random.default_rng(3)
+        good = rng.normal(0.0004, 0.002, 1200)
+        txt2 = rg.report(good, "X", 1000, 900.0, trades=600, sims=120, safety=1.0, min_half_life_sessions=250)
+        self.assertIn("THE SPIKE BINDS", txt2)
+        self.assertNotIn("The spike is not what ruins you here", txt2)
+
+    def test_both_caps_are_always_printed(self):
+        txt = rg.report(boomish(), "BOOM500", 20, 25.0, trades=400, sims=80, safety=1.0)
+        self.assertIn("survive one spike", txt)
+        self.assertIn("keep the bleed tolerable", txt)
+        self.assertIn("TWO CAPS", txt)
+
+    def test_governed_row_meets_its_half_life_target(self):
+        net = boomish()
+        f = rg.bleed_exposure(net, 250 * 20, tail_bps=25.0, tail_rate=1 / len(net))
+        s = rg.simulate(net, f, trades=2000, sims=300, tail_bps=25.0, tail_rate=1 / len(net))
+        self.assertGreaterEqual(s["half_life"], 250 * 20 * 0.95)
+        self.assertLess(s["p_ruin"], 0.05)
 
 
 class MinimumLot(unittest.TestCase):

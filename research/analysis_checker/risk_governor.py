@@ -54,6 +54,31 @@ def max_exposure(risk_frac: float, gap_bps: float, safety: float = SAFETY) -> fl
     return float(risk_frac / gap) if gap > 0 else 0.0
 
 
+DEFAULT_MIN_HALF_LIFE_SESSIONS = 250
+
+
+def bleed_exposure(net: Sequence[float], min_half_life_trades: float,
+                   tail_bps: Optional[float] = None, tail_rate: float = 0.0, hi: float = 50.0) -> float:
+    """Largest exposure whose fractional-sizing half-life is still at least `min_half_life_trades`.
+
+    This is the constraint the size cap does NOT cover. Sizing to the spike gap answers "can I survive one
+    spike"; it says nothing about the steady loss from a negative average trade. On a strategy that bleeds,
+    the bleed binds long before the tail does, and the two have to be enforced together."""
+    net = np.asarray(net, float)
+    if half_life(net, hi, tail_bps, tail_rate) >= min_half_life_trades:
+        return hi                                      # even a huge size lasts: the average trade is not negative
+    lo = 1e-6
+    if half_life(net, lo, tail_bps, tail_rate) < min_half_life_trades:
+        return 0.0                                     # no size is slow enough
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if half_life(net, mid, tail_bps, tail_rate) >= min_half_life_trades:
+            lo = mid
+        else:
+            hi = mid
+    return float(lo)
+
+
 def lot_hint(equity: float, exposure: float, price: float, contract_size: float = 1.0) -> float:
     """Lots the size cap allows. On Deriv synthetics the contract size is 1, so position value = lots x price."""
     value = equity * exposure
@@ -175,6 +200,7 @@ def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, ris
            session_len: int = 20, daily_cap: float = 0.02, siphon: float = 0.5, trades: int = 2000,
            sims: int = 1500, price: Optional[float] = None, tail_rate: Optional[float] = None,
            min_lot: Optional[float] = None, contract_size: float = 1.0, safety: float = SAFETY,
+           min_half_life_sessions: float = DEFAULT_MIN_HALF_LIFE_SESSIONS,
            compare: Sequence[float] = (10.0, 5.0)) -> str:
     net = np.asarray(net, float)
     cap = max_exposure(risk_frac, gap_bps, safety)
@@ -188,7 +214,22 @@ def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, ris
              + (f", and sized as if the next one is {gap_bps * safety:.0f} bps ({safety:g}x)."
                 if safety != 1.0 else " (taken as the bound itself, no extra multiple)."),
              f"Equity {equity:,.0f}. Risk cap {risk_frac * 100:.1f}% of the account on one spike.", ""]
-    lines += [f"SIZE CAP: position value at most {cap:.2f}x equity = {equity * cap:,.0f} per trade."]
+    spike_cap = cap
+    target_trades = min_half_life_sessions * session_len
+    bleed_cap = bleed_exposure(net, target_trades, gap_bps, tail_rate)
+    cap = min(spike_cap, bleed_cap)
+    binds = "the spike" if spike_cap <= bleed_cap else "the bleed"
+    lines += ["TWO CAPS, AND THE SMALLER ONE WINS:",
+              f"  survive one spike:        {spike_cap:>8.2f}x equity   (one {gap_bps * safety:.0f} bps move costs "
+              f"{risk_frac * 100:.1f}% of the account)",
+              f"  keep the bleed tolerable: {bleed_cap:>8.2f}x equity   (account still has half its money after "
+              f"{min_half_life_sessions:.0f} sessions)",
+              f"  {binds.upper()} BINDS. Size cap {cap:.2f}x equity = {equity * cap:,.0f} of position value per trade."]
+    if bleed_cap <= 0.0:
+        lines.append("  The bleed cap is ZERO: no size at all survives that long, because the average trade loses.")
+    elif binds == "the bleed":
+        lines.append(f"  Sizing to the spike alone would allow {spike_cap:.2f}x, which halves the account in "
+                     f"{_fmt_hl(half_life(net, spike_cap, gap_bps, tail_rate), session_len)}. The spike is not what ruins you here.")
     if price:
         lines += lot_verdict(equity, cap, price, min_lot, contract_size) if min_lot else [
             f"  At a price of {price:,.2f} that is about {lot_hint(equity, cap, price, contract_size):.3f} lots."]
@@ -199,7 +240,9 @@ def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, ris
     for lev in compare:
         rows.append((f"{lev:.0f}x flat, no caps", simulate(net, lev, trades, sims, session_len=session_len,
                                                            daily_cap=None, siphon=0.0, tail_bps=gap_bps, tail_rate=tail_rate)))
-    rows.append((f"{cap:.2f}x sized to the gap", simulate(net, cap, trades, sims, session_len=session_len,
+    rows.append((f"{spike_cap:.2f}x spike cap only", simulate(net, spike_cap, trades, sims, session_len=session_len,
+                                                              daily_cap=None, siphon=0.0, tail_bps=gap_bps, tail_rate=tail_rate)))
+    rows.append((f"{cap:.2f}x both caps", simulate(net, cap, trades, sims, session_len=session_len,
                                                           daily_cap=None, siphon=0.0, tail_bps=gap_bps, tail_rate=tail_rate)))
     rows.append((f"  + session stop at {daily_cap * 100:.0f}%", simulate(net, cap, trades, sims, session_len=session_len,
                                                                         daily_cap=daily_cap, siphon=0.0, tail_bps=gap_bps, tail_rate=tail_rate)))
@@ -211,7 +254,7 @@ def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, ris
         lines.append(f"{label:<30}  {s['median_end']:>9.2f}x  {s['p10_end']:>8.2f}x  {s['p90_end']:>7.2f}x  "
                      f"{s['dd95'] * 100:>11.0f}%  {s['p_ruin'] * 100:>8.1f}%  {_fmt_hl(s['half_life'], session_len)}")
     base, best = rows[0][1], rows[-1][1]
-    sized, capped, siph = rows[len(compare)][1], rows[len(compare) + 1][1], rows[len(compare) + 2][1]
+    sized, capped, siph = rows[len(compare) + 1][1], rows[len(compare) + 2][1], rows[len(compare) + 3][1]
     inert = []
     if capped["trades_taken"] > sized["trades_taken"] * 0.98:
         inert.append(f"The session stop almost never fired at {cap:.2f}x: {daily_cap * 100:.0f}% of the account is "
@@ -278,6 +321,8 @@ def main(argv=None) -> None:
     ap.add_argument("--gap-bps", type=float, default=None, help="worst spike gap in bps; default is the measured table")
     ap.add_argument("--measure", default=None, metavar="SYMBOL", help="measure the gap from live Deriv ticks instead")
     ap.add_argument("--risk", type=float, default=0.01, help="share of the account one spike may cost")
+    ap.add_argument("--min-half-life", type=float, default=DEFAULT_MIN_HALF_LIFE_SESSIONS,
+                    help="sessions the account must still have half its money after; sets the bleed cap")
     ap.add_argument("--safety", type=float, default=SAFETY,
                     help="multiple applied to the gap; use 1.0 when --gap-bps already comes from tail_bound.py")
     ap.add_argument("--tail-bound", action="store_true",
@@ -311,7 +356,8 @@ def main(argv=None) -> None:
         gap = a.gap_bps if a.gap_bps is not None else MEASURED_GAP_BPS.get(a.symbol.upper(), DEFAULT_GAP_BPS)
     price = a.price if a.price is not None else cached_price(a.symbol)
     print(report(net, a.symbol, a.equity, gap, a.risk, a.session, a.daily_cap, a.siphon, a.trades, a.sims, price,
-                 min_lot=a.min_lot, contract_size=a.contract_size, safety=a.safety))
+                 min_lot=a.min_lot, contract_size=a.contract_size, safety=a.safety,
+                 min_half_life_sessions=a.min_half_life))
 
 
 if __name__ == "__main__":

@@ -197,6 +197,68 @@ class Combined(unittest.TestCase):
         self.assertIn("WARNING", tb.format_bound(r))
 
 
+class ConditionalAndFilters(unittest.TestCase):
+    @staticmethod
+    def boom_like(n=80000, every=452, ceiling=31.0, seed=11):
+        """His measured BOOM500 shape: adverse on about 0.22% of ticks, spike size bounded near `ceiling`."""
+        rng = np.random.default_rng(seed)
+        sp = rng.random(n) < 1.0 / every
+        size = np.clip(rng.beta(2.2, 1.6, n) * ceiling, 0.2, ceiling)
+        r = np.where(sp, size / 1e4, -(1.0 / every) * np.mean(size) / 1e4 + rng.normal(0, 1e-7, n))
+        return 6048 * np.exp(np.cumsum(r))
+
+    def test_conditional_bound_is_about_the_spike_not_the_quiet_ticks(self):
+        s = tb.adverse_moves(self.boom_like(), 1, "short")
+        c = tb.conditional_bound(s, 0.99, sims=60)
+        uncond = tb.conformal_bound(s, 0.999)["bound_bps"]
+        self.assertLess(c["adverse_rate"], 0.01)
+        self.assertGreater(c["conformal"]["bound_bps"], uncond)     # the quiet ticks drag the unconditional down
+        self.assertLessEqual(c["conformal"]["bound_bps"], c["observed_max"] + 1e-9)
+
+    def test_conditional_refuses_when_there_are_almost_no_spikes(self):
+        r = tb.conditional_bound(np.r_[np.zeros(5000), np.array([3.0, 9.0])], 0.99)
+        self.assertIn("note", r)
+        self.assertNotIn("conformal", r)
+
+    def test_vacuous_stability_scan_is_untested_not_stable(self):
+        """When the threshold floor clamps every scan to one fit, stability must come back as None."""
+        s = tb.adverse_moves(self.boom_like(n=30000), 1, "short")
+        pos = s[s > 0]
+        r = tb.evt_bound(pos, 0.99, target_exceed=len(pos), sims=0, min_n=50)
+        self.assertIn(r.get("stable"), (None, True, False))
+        if r["distinct_fits"] < 2:
+            self.assertIsNone(r["stable"])
+            self.assertTrue(np.isnan(r["threshold_spread"]))
+
+    def test_scan_never_reports_duplicate_fits(self):
+        y = gpd_sample(0.2, 3.0, 9000, seed=29)
+        r = tb.evt_bound(y, 0.999, sims=0)
+        n = [k for k, _, _ in r["threshold_scan"]]
+        self.assertEqual(len(n), len(set(n)))
+
+    def test_quantile_regression_with_a_backwards_slope_is_excluded(self):
+        r = tb.combined_bound(self.boom_like(), 1, "short", sims=40)
+        q = r["quantile"]
+        if q["n"] < 300 or q["slope_per_vol_bps"] < 0:
+            self.assertIn("quantile_rejected", r)
+            self.assertNotIn("quantile at high vol", r["candidates_bps"])
+
+    def test_point_mass_bounds_are_kept_out_of_the_candidates(self):
+        p = self.boom_like()
+        r = tb.combined_bound(p, 1, "short", coverage=0.9, sims=40)
+        self.assertTrue(r["coverage_in_point_mass"])
+        self.assertNotIn("conformal", r["candidates_bps"])
+        self.assertNotIn("bucketed conformal", r["candidates_bps"])
+        self.assertIn("recommended_bps", r)                      # the conditional view still answers
+
+    def test_recommendation_lands_near_the_true_ceiling(self):
+        r = tb.combined_bound(self.boom_like(ceiling=31.0), 1, "short", sims=80)
+        self.assertGreater(r["recommended_bps"], 25.0)
+        self.assertLess(r["recommended_bps"], 45.0)
+        self.assertIn("CANDIDATES", tb.format_bound(r))
+        self.assertIn("GIVEN A SPIKE HITS YOU", tb.format_bound(r))
+
+
 class GovernorWiring(unittest.TestCase):
     def test_safety_of_one_uses_the_bound_as_given(self):
         self.assertAlmostEqual(rg.max_exposure(0.01, 200.0, safety=1.0), 0.5, places=9)
