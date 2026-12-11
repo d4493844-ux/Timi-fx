@@ -263,12 +263,18 @@ def format_models(rows: List[Dict], j: Dict, symbol: str) -> str:
 
 # ---------------------------------------------------------------- live menu
 
+GATEWAYS = ["wss://api.derivws.com/trading/v1/options/ws/public",
+            "wss://ws.derivws.com/websockets/v3?app_id=1",
+            "wss://ws.binaryws.com/websockets/v3?app_id=1"]
+
+
 def api(request: Dict, url: Optional[str] = None, timeout: int = 25) -> Dict:
+    """One request against one gateway. Raises with the API's own message, never a paraphrase."""
     try:
         import websockets
     except ImportError:
         raise SystemExit("pip install --user websockets")
-    url = url or os.environ.get("TIMI_DERIV_URL") or DEFAULT_URL
+    url = url or os.environ.get("TIMI_DERIV_URL") or GATEWAYS[0]
 
     async def go() -> Dict:
         async with websockets.connect(url, open_timeout=timeout, close_timeout=5) as ws:
@@ -276,29 +282,66 @@ def api(request: Dict, url: Optional[str] = None, timeout: int = 25) -> Dict:
             for _ in range(12):
                 msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
                 if msg.get("error"):
-                    raise RuntimeError(msg["error"].get("message", "refused"))
+                    e = msg["error"]
+                    raise RuntimeError(f"{e.get('code', '?')}: {e.get('message', 'refused')}")
                 if msg.get("msg_type") not in (None, "ping"):
                     return msg
-        raise RuntimeError("no reply")
+        raise RuntimeError("no reply within the message limit")
 
     return asyncio.run(go())
 
 
-def list_contracts(symbol: str, url: Optional[str] = None) -> List[Dict]:
+def try_api(request_variants: List[Dict], urls: Optional[Sequence[str]] = None,
+            verbose: bool = True) -> Tuple[Optional[Dict], List[str]]:
+    """Every combination of request shape and gateway, collecting what each one actually said.
+
+    Deriv runs more than one gateway and they take different field names, so a single failure tells you
+    nothing. Reporting the real errors is the difference between "check the code" and knowing whether the
+    endpoint exists, the symbol is wrong, or the gateway does not serve that call."""
+    tried: List[str] = []
+    for url in (urls or GATEWAYS):
+        host = url.split("//")[-1].split("/")[0]
+        for req in request_variants:
+            label = f"{host} {','.join(k for k in req if k not in ('passthrough',))}"
+            try:
+                msg = api(req, url)
+            except Exception as e:
+                tried.append(f"  {label}: {str(e)[:95]}")
+                if verbose:
+                    print(f"    tried {label} -> {str(e)[:80]}", flush=True)
+                continue
+            tried.append(f"  {label}: replied with keys {sorted(msg)[:6]}")
+            if verbose:
+                print(f"    tried {label} -> replied", flush=True)
+            return msg, tried
+    return None, tried
+
+
+def list_contracts(symbol: str, url: Optional[str] = None, verbose: bool = True) -> List[Dict]:
     """Everything Deriv will sell on this symbol, with its barrier and duration limits.
 
     This is the search space. A market maker quoting dozens of contract types across fifty indices,
     continuously, is pricing a great many things, and they do not all have to be right."""
-    for field in ("underlying_symbol", "symbol"):
-        try:
-            msg = api({"contracts_for": symbol, field: symbol}, url)
-        except RuntimeError:
-            continue
-        body = msg.get("contracts_for") or {}
-        rows = body.get("available") or []
-        if rows:
-            return rows
-    raise RuntimeError(f"no contract list for {symbol}; check the code with symbols.py")
+    variants = [{"contracts_for": symbol, "currency": "USD", "product_type": "basic"},
+                {"contracts_for": symbol, "underlying_symbol": symbol, "currency": "USD"},
+                {"contracts_for": symbol},
+                {"contracts_for_company": symbol, "currency": "USD"}]
+    msg, tried = try_api(variants, [url] if url else None, verbose)
+    if msg is None:
+        raise RuntimeError("no gateway served a contract list for " + symbol + ".\n"
+                           + "\n".join(tried)
+                           + "\n  If every line says the symbol is invalid, get the code from symbols.py."
+                           + "\n  If they say the call is unknown, this gateway does not serve contracts_for"
+                           + "\n  and the menu has to be read from the Deriv website instead.")
+    body = msg.get("contracts_for") or msg.get("contracts_for_company") or {}
+    rows = body.get("available") if isinstance(body, dict) else None
+    if not rows:
+        raise RuntimeError(f"a gateway replied for {symbol} but with no contract list.\n"
+                           f"  reply keys: {sorted(msg)}\n"
+                           f"  body keys: {sorted(body) if isinstance(body, dict) else type(body).__name__}\n"
+                           f"  That is a response-shape change, not a bad symbol. Paste this and it can be"
+                           f" parsed.")
+    return rows
 
 
 def format_contracts(rows: List[Dict], symbol: str) -> str:
@@ -355,6 +398,7 @@ def main(argv=None) -> None:
         print(format_step(rows, sd["step_bps"], a.symbol))
         return
     if a.cmd == "list":
+        print(f"asking each gateway for the contract menu on {a.symbol} ...", flush=True)
         print(format_contracts(list_contracts(a.symbol), a.symbol))
         return
 
@@ -375,7 +419,7 @@ def main(argv=None) -> None:
         try:
             print(format_contracts(list_contracts(a.symbol), a.symbol))
         except Exception as e:
-            print(f"  could not fetch it ({str(e)[:100]})")
+            print(str(e))
 
 
 if __name__ == "__main__":

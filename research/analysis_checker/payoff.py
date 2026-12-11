@@ -164,9 +164,8 @@ def fetch_quote(symbol: str, duration_sec: int, stake: float = 1.0, contract_typ
         raise SystemExit("pip install --user websockets")
 
     async def go() -> Dict:
-        from analysis_checker import deriv_history as dh
-        url = getattr(dh, "WS_URL", None) or os.environ.get(
-            "TIMI_DERIV_URL", "wss://api.derivws.com/trading/v1/options/ws/public")
+        from analysis_checker import contract_scan as cscan
+        url = os.environ.get("TIMI_DERIV_URL") or cscan.GATEWAYS[0]
         async with websockets.connect(url, open_timeout=timeout, close_timeout=5) as ws:
             # The newer gateway takes `underlying_symbol` and rejects `symbol`; the legacy one is the
             # other way round. Try each rather than guessing which gateway answered.

@@ -277,3 +277,9 @@ So Step Index is not a diffusion. It is a **simple symmetric random walk with a 
 The case that needs no arithmetic is the valuable one: **after N ticks the price cannot have moved more than N x 0.1368 bps.** A 10 bps barrier is 74 steps away, so over 60 ticks the touch probability is exactly zero — not small, zero. A touch contract there can never pay; a no-touch contract there is a certainty with a fair payout of exactly 1.0000, and any payout above that is riskless. No diffusion model ever returns an exact zero, which is precisely why using the wrong model on this instrument is expensive.
 
     python3 research/analysis_checker/contract_scan.py step --symbol stpRNG --pages 40
+
+### Diagnostics on the live menu
+
+`list_contracts` originally caught every API failure and raised one generic "check the code" message, which hid the actual reason. It now tries four request shapes across three gateways — Deriv runs more than one and they accept different field names — and on failure reports what each attempt actually said. A reply that arrives but carries no contract list is reported as a response-shape change rather than a bad symbol, with the reply's keys, since those are completely different problems with different fixes. Tests assert the real error survives, that more than one gateway is attempted, and that the first working request shape is the one used.
+
+    python3 research/analysis_checker/contract_scan.py list --symbol stpRNG
