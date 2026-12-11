@@ -75,7 +75,10 @@ class Instrument:
 
     def round_lots(self, lots: float) -> float:
         """Snap to the broker's volume step. Returns 0.0 when the size is below the minimum, because the
-        broker would reject it, and a rejected order is not a smaller order."""
+        broker would reject it, and a rejected order is not a smaller order. A size or step that is not a
+        finite positive number returns 0.0 too, rather than raising deep inside a backtest loop."""
+        if not np.isfinite(lots) or not np.isfinite(self.lot_step) or self.lot_step <= 0:
+            return 0.0
         if lots < self.min_lot - 1e-12:
             return 0.0
         return float(min(round(lots / self.lot_step) * self.lot_step, self.max_lot))

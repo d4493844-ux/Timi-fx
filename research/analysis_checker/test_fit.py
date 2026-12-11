@@ -55,6 +55,23 @@ class LotsFile(unittest.TestCase):
         self.assertEqual(t["BOOM500"], 0.3)
         self.assertEqual(t["JD75"], fs.MIN_LOT["JD75"])      # untouched entries survive
 
+    def test_every_table_key_is_uppercase(self):
+        """stpRNG was the one mixed-case key, and it crashed the scan on an uppercased lookup."""
+        for k in fs.MIN_LOT:
+            self.assertEqual(k, k.upper(), f"{k} would never be found")
+
+    def test_the_step_index_is_found(self):
+        self.assertTrue(np.isfinite(fs.MIN_LOT.get("STPRNG", float("nan"))))
+        rows = fs.scan(["stpRNG"], 20.0, 0.87, fs.MIN_LOT, loader=lambda s, p: walk(3000, seed=1, start=9000.0))
+        self.assertNotIn("error", rows[0])
+        self.assertTrue(np.isfinite(rows[0]["min_lot"]))
+
+    def test_an_unknown_symbol_is_skipped_with_an_instruction(self):
+        rows = fs.scan(["WHO_KNOWS"], 20.0, 0.87, fs.MIN_LOT, do_backtest=True,
+                       loader=lambda s, p: walk(3000, seed=1, start=100.0))
+        self.assertIn("lots-file", rows[0]["error"])
+        self.assertIn("WHO_KNOWS", fs.format_scan(rows, 20.0, 0.87, 2.0, 20.0, 5, ex.SELL))
+
     def test_no_file_means_the_defaults(self):
         self.assertEqual(fs.load_lots(None), fs.MIN_LOT)
 
@@ -101,7 +118,7 @@ class TheoryMatchesMeasurement(unittest.TestCase):
 class ScanAndReport(unittest.TestCase):
     def test_scan_uses_the_injected_loader_and_flags_fit(self):
         rows = fs.scan(["1HZ100V", "BOOM500"], 20.0, 0.87, {"1HZ100V": 0.01, "BOOM500": 0.2},
-                       loader=lambda s, p: walk(3000, start=1600.0 if s == "1HZ100V" else 6048.0))
+                       loader=lambda s, p: walk(3000, start=(1600.0 if s == "1HZ100V" else 6048.0)))
         self.assertTrue(rows[0]["fits"])
         self.assertFalse(rows[1]["fits"])
 

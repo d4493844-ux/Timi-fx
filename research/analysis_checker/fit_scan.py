@@ -42,8 +42,9 @@ MIN_LOT = {
     "JD10": 0.01, "JD25": 0.01, "JD50": 0.01, "JD75": 0.01, "JD100": 0.01,
     "BOOM300N": 1.0, "BOOM500": 0.2, "BOOM1000": 0.1,
     "CRASH300N": 1.0, "CRASH500": 0.2, "CRASH1000": 0.1,
-    "stpRNG": 0.1,
+    "STPRNG": 0.1,
 }
+MIN_LOT = {k.upper(): v for k, v in MIN_LOT.items()}      # lookups uppercase, so the table must too
 VOLATILITY = ["R_10", "R_25", "R_50", "R_75", "R_100", "1HZ10V", "1HZ25V", "1HZ50V", "1HZ75V", "1HZ100V"]
 DEFAULT_SYMBOLS = VOLATILITY + ["JD25", "JD75", "BOOM500", "CRASH500", "stpRNG"]
 
@@ -104,7 +105,12 @@ def scan(symbols: Sequence[str], equity: float, cap: float, lots_table: Dict[str
     loader = loader or (lambda s, p: ts.load_ticks(s, p)["p"])
     rows = []
     for sym in symbols:
-        row: Dict = {"symbol": sym, "min_lot": lots_table.get(sym.upper(), float("nan"))}
+        lot = lots_table.get(sym.upper(), float("nan"))
+        row: Dict = {"symbol": sym, "min_lot": lot}
+        if not np.isfinite(lot) or lot <= 0:
+            row["error"] = "no minimum lot known: add it with --lots-file (MT5, Specification, Volume min)"
+            rows.append(row)
+            continue
         try:
             print(f"{sym}: loading ticks ...", flush=True)
             p = np.asarray(loader(sym, pages), float)
@@ -114,7 +120,7 @@ def scan(symbols: Sequence[str], equity: float, cap: float, lots_table: Dict[str
             continue
         row.update(fits(equity, cap, float(p[-1]), row["min_lot"]))
         if do_backtest:
-            size = max(row["min_lot"], 0.01)
+            size = max(float(row["min_lot"]), 0.01)
             row["bt"] = backtest_symbol(p, spread_bps, size, row["min_lot"], stop_bps, hold, gap,
                                         side, max(equity, row["needed_equity"]), None)
             row["bt_unconstrained_equity"] = max(equity, row["needed_equity"])

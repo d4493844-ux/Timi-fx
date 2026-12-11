@@ -122,6 +122,15 @@ class LotRules(unittest.TestCase):
         self.assertEqual(len(r.closed), 0)
         self.assertTrue(any("below broker minimum" in x for x in r.rejected))
 
+    def test_a_nan_size_returns_zero_instead_of_crashing(self):
+        i = inst(min_lot=0.2)
+        self.assertEqual(i.round_lots(float("nan")), 0.0)
+        self.assertEqual(inst(lot_step=0.0).round_lots(1.0), 0.0)
+        br = ex.BacktestBroker(i, 1000.0)
+        r = ex.run(br, Once(ex.BUY, float("nan"), at=0), np.full(5, 100.0))
+        self.assertEqual(len(r.closed), 0)
+        self.assertTrue(any("below broker minimum" in x for x in r.rejected))
+
     def test_max_lot_is_respected(self):
         self.assertAlmostEqual(inst(max_lot=2.0).round_lots(50.0), 2.0, places=9)
 
