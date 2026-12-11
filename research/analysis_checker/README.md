@@ -96,3 +96,24 @@ Checked on 60 random walks: p <= 0.05 in 5% of them, as it should. Checked on pl
     python3 research/analysis_checker/risk_governor.py BOOM500:SELL --measure BOOM500 # measure the gap from live ticks
 
 The report always states the half-life of the account in trades and sessions, so the cost of continuing is visible. A test asserts that no combination of settings makes a negative-average strategy end above its start.
+
+## Tail bound and drift watch (v9)
+
+`tail_bound.py` replaces the invented "twice the worst gap" safety factor with a measured bound, by three methods that fail in different directions:
+
+- **Conformal prediction** (split conformal): guaranteed coverage, distribution-free, but can never exceed the worst move already seen, and coverage above `1 - 1/(n+1)` is unreachable.
+- **EVT** (peaks over threshold, generalized Pareto fitted by Grimshaw's profile MLE in pure numpy, validated against `scipy.stats.genpareto.fit` to three decimals): the only method that extrapolates past what has been seen. Reported with a bootstrap confidence interval; size from the upper end. The fitted shape says whether the tail is bounded at all.
+- **Quantile regression** on the pinball loss, plus Mondrian (bucketed) conformal: makes the bound conditional on trailing volatility.
+
+The recommended bound is the largest of the three.
+
+Two things in here matter more than the methods. The **threshold is counted from the top**, not taken as a fixed percentile: on Boom and Crash a short position sees zero adverse move on ~99% of ticks, so a 95th-percentile threshold lands on zero, the exceedances become a mixture of noise and spikes, and the fit is meaningless. And the **threshold stability scan** pushes the threshold higher (never lower) and refuses to trust a fit whose answer swings by more than 1.5x.
+
+    python3 research/analysis_checker/tail_bound.py BOOM500 --side short
+    python3 research/analysis_checker/risk_governor.py BOOM500:SELL --equity 20 --tail-bound
+
+`drift_watch.py` tests whether Deriv has retuned a synthetic index since a baseline window: spike rate (conditional binomial, the exact test for Poisson rates), ordinary volatility and spike size (permutation tests, so no distributional assumption and no scipy). One spike threshold is used across both windows, because recomputing it per window lets a volatility change hide a rate change. The report prints how many spikes are needed for the rate test to have power, and says UNDERPOWERED rather than "stable" when there are too few.
+
+    python3 research/analysis_checker/drift_watch.py BOOM500 --pages 80
+
+Neither module is a signal. They measure risk and detect changes in the generator.

@@ -174,17 +174,19 @@ def _fmt_hl(h: float, session_len: int) -> str:
 def report(net: Sequence[float], symbol: str, equity: float, gap_bps: float, risk_frac: float = 0.01,
            session_len: int = 20, daily_cap: float = 0.02, siphon: float = 0.5, trades: int = 2000,
            sims: int = 1500, price: Optional[float] = None, tail_rate: Optional[float] = None,
-           min_lot: Optional[float] = None, contract_size: float = 1.0,
+           min_lot: Optional[float] = None, contract_size: float = 1.0, safety: float = SAFETY,
            compare: Sequence[float] = (10.0, 5.0)) -> str:
     net = np.asarray(net, float)
-    cap = max_exposure(risk_frac, gap_bps)
+    cap = max_exposure(risk_frac, gap_bps, safety)
     obs_worst = float(np.abs(net.min()) * 1e4)
     tail_rate = (float((net <= net.min() * 0.999).mean()) if tail_rate is None else tail_rate)
     tail_rate = max(tail_rate, 1.0 / max(len(net), 1))
     lines = [f"RISK GOVERNOR  {symbol}",
              f"{len(net)} past trades, average {net.mean() * 1e4:+.2f} bps, win {(net > 0).mean() * 100:.0f}%, "
              f"worst in this file {obs_worst:.0f} bps.",
-             f"Worst spike gap used: {gap_bps:.0f} bps, and sized as if the next one is {gap_bps * SAFETY:.0f} bps.",
+             f"Worst spike gap used: {gap_bps:.0f} bps"
+             + (f", and sized as if the next one is {gap_bps * safety:.0f} bps ({safety:g}x)."
+                if safety != 1.0 else " (taken as the bound itself, no extra multiple)."),
              f"Equity {equity:,.0f}. Risk cap {risk_frac * 100:.1f}% of the account on one spike.", ""]
     lines += [f"SIZE CAP: position value at most {cap:.2f}x equity = {equity * cap:,.0f} per trade."]
     if price:
@@ -276,6 +278,10 @@ def main(argv=None) -> None:
     ap.add_argument("--gap-bps", type=float, default=None, help="worst spike gap in bps; default is the measured table")
     ap.add_argument("--measure", default=None, metavar="SYMBOL", help="measure the gap from live Deriv ticks instead")
     ap.add_argument("--risk", type=float, default=0.01, help="share of the account one spike may cost")
+    ap.add_argument("--safety", type=float, default=SAFETY,
+                    help="multiple applied to the gap; use 1.0 when --gap-bps already comes from tail_bound.py")
+    ap.add_argument("--tail-bound", action="store_true",
+                    help="measure the gap with tail_bound.py on live ticks instead of the table, and set safety to 1.0")
     ap.add_argument("--session", type=int, default=20, help="trades per session")
     ap.add_argument("--daily-cap", type=float, default=0.02, help="session loss that stops trading for the session")
     ap.add_argument("--siphon", type=float, default=0.5, help="share of each new equity high moved out of the market")
@@ -291,11 +297,21 @@ def main(argv=None) -> None:
     if a.measure:
         gap = measure_gap(a.measure)
         print(f"measured worst single-tick move on {a.measure}: {gap:.0f} bps", flush=True)
+    elif a.tail_bound:
+        from analysis_checker import tail_bound as tbnd
+        from analysis_checker import tick_scalp as ts
+        side = "short" if ":" in a.file and a.file.split(":")[-1].upper() == "SELL" else "long"
+        print(f"measuring the tail bound on {a.symbol} ticks (adverse direction: {side}) ...", flush=True)
+        r = tbnd.combined_bound(ts.load_ticks(a.symbol, 40)["p"], 1, side)
+        gap = r["recommended_bps"]
+        a.safety = 1.0
+        print(f"tail bound {gap:.1f} bps from {r['recommended_from']} "
+              f"({r['safety_vs_observed']:.2f}x the worst move seen)", flush=True)
     else:
         gap = a.gap_bps if a.gap_bps is not None else MEASURED_GAP_BPS.get(a.symbol.upper(), DEFAULT_GAP_BPS)
     price = a.price if a.price is not None else cached_price(a.symbol)
     print(report(net, a.symbol, a.equity, gap, a.risk, a.session, a.daily_cap, a.siphon, a.trades, a.sims, price,
-                 min_lot=a.min_lot, contract_size=a.contract_size))
+                 min_lot=a.min_lot, contract_size=a.contract_size, safety=a.safety))
 
 
 if __name__ == "__main__":
