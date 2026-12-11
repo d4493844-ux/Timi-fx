@@ -102,25 +102,68 @@ def write_csv(table: Dict[str, Tuple[float, float, float, float]], path: str = C
 
 # ---------------------------------------------------------------- browser
 
-def install_browser() -> None:
-    print("installing playwright and chromium (about 150 MB, once) ...", flush=True)
+def disk_free_mb(path: str = None) -> float:
+    st = os.statvfs(path or os.path.expanduser("~"))
+    return st.f_bavail * st.f_frsize / 1e6
+
+
+def install_browser(shell_only: bool = True) -> None:
+    """Installs the browser. `shell_only` fetches just chromium-headless-shell, about 130 MB, instead of the
+    full Chrome build at 206 MB plus the shell on top. Cloud Shell has 5 GB of home and the full install does
+    not fit alongside a cache of tick data."""
+    free = disk_free_mb()
+    print(f"{free:,.0f} MB free in your home directory", flush=True)
+    if free < 400:
+        print("  That is not enough. Free some space first (see --check-disk) and run again.", flush=True)
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--user", "playwright"])
-    subprocess.check_call([sys.executable, "-m", "playwright", "install", "chromium"])
-    subprocess.call([sys.executable, "-m", "playwright", "install-deps", "chromium"])
+    target = "chromium-headless-shell" if shell_only else "chromium"
+    print(f"installing {target} ...", flush=True)
+    subprocess.check_call([sys.executable, "-m", "playwright", "install", target])
+    subprocess.call([sys.executable, "-m", "playwright", "install-deps", target])
 
 
-def scrape(url: str = SPEC_URL, max_pages: int = 40, timeout: int = 45000) -> Tuple[str, Dict]:
+def check_disk() -> str:
+    """What is taking up the space, biggest first, so nothing useful gets deleted by guesswork."""
+    home = os.path.expanduser("~")
+    L = [f"{disk_free_mb():,.0f} MB free in {home}", "", "largest directories:"]
+    try:
+        out = subprocess.run(["du", "-sm", os.path.join(home, ".cache"), os.path.join(home, ".local"),
+                              DATA, os.path.join(home, "Timi-fx")], capture_output=True, text=True).stdout
+        for ln in sorted((l for l in out.splitlines() if l.strip()),
+                         key=lambda l: -int(l.split()[0])):
+            mb, path = ln.split(maxsplit=1)
+            L.append(f"  {int(mb):>7,} MB  {path}")
+    except Exception as e:
+        L.append(f"  could not measure ({e})")
+    L += ["", "The cached minute candles under data/ are the usual culprit: the signal replay saves up to",
+          "285,000 candles per symbol. They are re-downloadable, so they are the safe thing to delete:",
+          f"  rm -f {os.path.join(DATA, '*_1M.csv')}",
+          "Then the browser install has room. Tick caches (*_ticks.csv) are smaller and worth keeping."]
+    return "\n".join(L)
+
+
+def scrape(url: str = SPEC_URL, max_pages: int = 40, timeout: int = 45000,
+           executable: Optional[str] = None) -> Tuple[str, Dict]:
     """Renders the page, clicks through every tab and page, and returns the accumulated HTML and table."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         install_browser()
         from playwright.sync_api import sync_playwright
+    launch: Dict = {"args": ["--no-sandbox", "--disable-dev-shm-usage"]}
+    if executable:
+        launch["executable_path"] = executable
 
     chunks: List[str] = []
     table: Dict[str, Tuple[float, float, float, float]] = {}
     with sync_playwright() as pw:
-        br = pw.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+        try:
+            br = pw.chromium.launch(**launch)
+        except Exception as e:
+            if executable or "headless_shell" not in str(e).lower():
+                raise
+            print("  the headless shell is missing; trying the full chromium build", flush=True)
+            br = pw.chromium.launch(channel="chromium", **launch)
         pg = br.new_page(viewport={"width": 1600, "height": 1200})
         pg.goto(url, timeout=timeout, wait_until="domcontentloaded")
         try:
@@ -171,7 +214,12 @@ def main(argv=None) -> None:
     ap.add_argument("--install", action="store_true", help="install playwright and chromium, then stop")
     ap.add_argument("--url", default=SPEC_URL)
     ap.add_argument("--no-audit", action="store_true")
+    ap.add_argument("--check-disk", action="store_true", help="show what is using the space and what is safe to delete")
+    ap.add_argument("--executable", default=None, help="path to an existing chrome or chromium binary")
     a = ap.parse_args(argv)
+    if a.check_disk:
+        print(check_disk())
+        return
     if a.install:
         install_browser()
         return
@@ -183,7 +231,7 @@ def main(argv=None) -> None:
         print(f"{len(body)} data rows")
         table = to_swap_table(hdr, body)
     else:
-        html, table = scrape(a.url)
+        html, table = scrape(a.url, executable=a.executable)
         os.makedirs(DATA, exist_ok=True)
         with open(HTML_PATH, "w", encoding="utf-8") as f:
             f.write(html)

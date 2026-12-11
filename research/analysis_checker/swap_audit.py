@@ -109,6 +109,44 @@ def annualise(d: Dict, point_size: float, contract_size: float, base_usd: float,
             "notional_usd": notional}
 
 
+PIP = {"JPY": 0.001, "DEFAULT": 0.00001}      # Deriv quotes JPY crosses to 3 decimals, most others to 5
+
+
+def fetch_prices(symbols: Sequence[str], pages: int = 1) -> Dict[str, Dict]:
+    """Spot levels from Deriv's own tick feed, so the annualised figures use live prices.
+
+    Needs the base and the quote currency against USD to turn a swap in points into a percent of notional.
+    Both come from the same feed: frxAUDUSD gives base/USD, frxUSDJPY inverted gives quote/USD."""
+    from analysis_checker import tick_scalp as ts
+    cache: Dict[str, float] = {}
+
+    def spot(a: str, b: str) -> Optional[float]:
+        """a/b, from whichever direction Deriv quotes it."""
+        if a == b:
+            return 1.0
+        for sym, inv in ((f"frx{a}{b}", False), (f"frx{b}{a}", True)):
+            if sym in cache:
+                return (1.0 / cache[sym]) if inv else cache[sym]
+            try:
+                v = float(ts.load_ticks(sym, pages)["p"][-1])
+            except Exception:
+                continue
+            cache[sym] = v
+            return (1.0 / v) if inv else v
+        return None
+
+    out: Dict[str, Dict] = {}
+    for sym in symbols:
+        b, q = split_pair(sym)
+        if len(q) != 3:
+            continue
+        base_usd, quote_usd = spot(b, "USD"), spot(q, "USD")
+        if not base_usd or not quote_usd:
+            continue
+        out[sym] = {"point_size": PIP.get(q, PIP["DEFAULT"]), "base_usd": base_usd, "quote_usd": quote_usd}
+    return out
+
+
 def audit(table: Dict[str, Tuple[float, float, float, float]], prices: Optional[Dict] = None,
           min_keep: float = 0.4) -> List[Dict]:
     rows = []
@@ -152,6 +190,12 @@ def format_audit(rows: List[Dict], min_keep: float = 0.4) -> str:
             dv = f"{r['implied_vs_policy']:+.2f}%" if r.get("implied_vs_policy") is not None else "      -"
             L.append(f"{r['symbol']:<10} {r['long_pct_yr']:>+6.2f}%  {r['short_pct_yr']:>+6.2f}%  "
                      f"{r['differential_pct_yr']:>+12.2f}%  {pg:>10}  {dv:>11}")
+        mk = [r["markup_pct_yr"] for r in rows if "markup_pct_yr" in r]
+        if mk:
+            L += ["", f"The markup in comparable units: {min(mk):.2f}% to {max(mk):.2f}% a year across these pairs.",
+                  f"So the rule is simply this: you RECEIVE (differential - {sum(mk) / len(mk):.2f}%) on the paying side",
+                  f"and PAY (differential + {sum(mk) / len(mk):.2f}%) on the other. Carry survives only where the",
+                  "interest differential comfortably exceeds that, which means only against a near-zero-rate currency."]
         L += ["", "'difference' checks the markup model: the implied differential should sit near the real policy-rate",
               "gap. A large disagreement means either the policy rates in POLICY_RATE are stale or the symmetric",
               "markup assumption is wrong for that pair. Fix the rates before doubting the model."]
@@ -234,6 +278,8 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--table", default=None, help="instrument,swap_long,swap_short per line")
     ap.add_argument("--fetch", action="store_true", help="scrape deriv.com/trading-specifications")
+    ap.add_argument("--prices", action="store_true",
+                    help="fetch spot levels from Deriv to annualise the figures into percent a year")
     ap.add_argument("--min-keep", type=float, default=0.4,
                     help="share of the differential that must survive for a pair to count as viable")
     a = ap.parse_args(argv)
@@ -249,8 +295,13 @@ def main(argv=None) -> None:
                   "  Using the seed table. Page through the site and use --table for the rest.", flush=True)
         else:
             table = got
+    prices = None
+    if a.prices:
+        print("fetching spot levels from Deriv ...", flush=True)
+        prices = fetch_prices(list(table))
+        print(f"  got {len(prices)} of {len(table)}", flush=True)
     print()
-    print(format_audit(audit(table, min_keep=a.min_keep), a.min_keep))
+    print(format_audit(audit(table, prices, a.min_keep), a.min_keep))
 
 
 if __name__ == "__main__":

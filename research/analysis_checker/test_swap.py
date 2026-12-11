@@ -79,6 +79,60 @@ class Annualise(unittest.TestCase):
         self.assertEqual(sa.annualise(sa.decompose(5.0, -5.0), 0.001, 0.0, 1.0, 1.0), {})
 
 
+class AnnualisedMarkup(unittest.TestCase):
+    """The markup in points is not comparable between pairs, because JPY crosses use a different point size.
+    In percent a year it is, and that is what makes the rule usable."""
+
+    PRICES = {"AUDJPY": {"point_size": 0.001, "base_usd": 0.65, "quote_usd": 0.0065},
+              "AUDUSD": {"point_size": 0.00001, "base_usd": 0.65, "quote_usd": 1.0}}
+
+    def test_markup_is_similar_across_pairs_once_annualised(self):
+        rows = sa.audit({k: sa.SEED[k] for k in self.PRICES}, self.PRICES)
+        mk = [r["markup_pct_yr"] for r in sa.audit(sa.SEED, self._all_prices())]
+        mk = [r for r in mk]
+        self.assertTrue(all(0.5 < x < 3.0 for x in mk), mk)
+        self.assertLess(max(mk) - min(mk), 1.2)
+
+    # approximate quote-currency-into-USD rates; a wrong one here shows up as a wrong annual figure,
+    # which is exactly what the implied-vs-policy check is for
+    QUOTE_USD = {"CAD": 0.715, "CHF": 1.25, "JPY": 0.0065, "NZD": 0.58, "SGD": 0.775, "USD": 1.0}
+
+    def _all_prices(self):
+        return {k: {"point_size": sa.PIP.get(sa.split_pair(k)[1], sa.PIP["DEFAULT"]),
+                    "base_usd": 0.65, "quote_usd": self.QUOTE_USD[sa.split_pair(k)[1]]} for k in sa.SEED}
+
+    def test_the_implied_differential_tracks_the_policy_gap(self):
+        """The model's own check: implied minus policy should be a small consistent offset, not noise."""
+        rows = sa.audit(sa.SEED, self._all_prices())
+        diffs = [r["implied_vs_policy"] for r in rows if "implied_vs_policy" in r]
+        self.assertEqual(len(diffs), 6)
+        self.assertTrue(all(d > 0 for d in diffs), diffs)      # consistently one-signed, not scattered
+        self.assertLess(max(diffs) - min(diffs), 1.5)
+
+    def test_a_wrong_conversion_rate_shows_up_in_that_check(self):
+        """A mistyped quote rate must break the policy cross-check rather than pass silently."""
+        bad = self._all_prices()
+        bad["AUDCHF"]["quote_usd"] = 0.75                  # CHF is about 1.25, not 0.75
+        diffs = [r["implied_vs_policy"] for r in sa.audit(sa.SEED, bad) if "implied_vs_policy" in r]
+        self.assertFalse(all(d > 0 for d in diffs))
+
+    def test_long_and_short_annual_figures_bracket_the_differential(self):
+        r = sa.audit({"AUDJPY": sa.SEED["AUDJPY"]}, self.PRICES)[0]
+        self.assertLess(r["long_pct_yr"], r["differential_pct_yr"])
+        self.assertGreater(r["short_pct_yr"] * -1, r["differential_pct_yr"])
+        self.assertAlmostEqual(r["long_pct_yr"] + r["markup_pct_yr"], r["differential_pct_yr"], places=6)
+
+    def test_report_states_the_rule_in_percent(self):
+        txt = sa.format_audit(sa.audit({k: sa.SEED[k] for k in self.PRICES}, self.PRICES))
+        self.assertIn("markup in comparable units", txt)
+        self.assertIn("near-zero-rate currency", txt)
+
+    def test_jpy_point_size_is_not_applied_to_other_crosses(self):
+        self.assertEqual(sa.PIP.get("JPY"), 0.001)
+        self.assertEqual(sa.PIP["DEFAULT"], 0.00001)
+        self.assertNotEqual(sa.PIP.get("CHF", sa.PIP["DEFAULT"]), sa.PIP["JPY"])
+
+
 class PairsAndPolicy(unittest.TestCase):
     def test_pair_splitting_handles_suffixes(self):
         self.assertEqual(sa.split_pair("AUDJPY"), ("AUD", "JPY"))
