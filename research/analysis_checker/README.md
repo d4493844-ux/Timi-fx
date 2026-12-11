@@ -161,3 +161,23 @@ The backtest half is a self-check on the whole toolchain. The volatility indices
 
     python3 research/analysis_checker/fit_scan.py --equity 20 --cap 0.87
     python3 research/analysis_checker/fit_scan.py --equity 20 --cap 0.87 --backtest --pages 20
+
+## Swap audit — experiment 1 (v12)
+
+`swap_audit.py` decides whether a carry premium exists to harvest on Deriv **before** any strategy is built, from the two published swap numbers alone. No MT5, no prices, no conversion rates.
+
+Model the broker as quoting a markup `m` either side of the true differential `X`, both in points: `swap_long = +X - m` and `swap_short = -X - m`. Two equations, two unknowns:
+
+    X = (swap_long - swap_short) / 2
+    m = -(swap_long + swap_short) / 2
+    keep = swap_long / X
+
+When `m` exceeds `X`, both sides pay and carry is structurally impossible on that pair however the portfolio is built. When `X` comfortably exceeds `m`, a premium survives.
+
+On the six AUD pairs read off Deriv's own specification table, the markup is strikingly consistent at 2.85 to 4.15 points per side, while the differential varies with the rate gap. So the rule is: **carry survives where the interest differential exceeds roughly 3 points and dies where the two currencies have similar policy rates.** AUDUSD is the one that dies (differential 1.54 points against a 2.76 point markup) and AUD/USD policy rates are within 0.15% of each other. AUDJPY keeps 70%.
+
+    python3 research/analysis_checker/swap_audit.py                      # the verified seed table
+    python3 research/analysis_checker/swap_audit.py --fetch              # scrape all 70 instruments
+    python3 research/analysis_checker/swap_audit.py --table pairs.csv    # instrument,swap_long,swap_short
+
+The symmetric-markup model is an assumption. The report cross-checks it by comparing the implied differential against the real policy-rate gap, and `annualise` is validated against Deriv's own worked example from their swap calculator (0.2 lots short AUDJPY, about USD 1.76 a night).
