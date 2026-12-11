@@ -129,3 +129,24 @@ Sizing to the spike gap answers only "can I survive one spike". It says nothing 
 `bleed_exposure` solves for the largest exposure whose fractional-sizing half-life still meets a target (`--min-half-life`, in sessions, default 250), and the governor now enforces `min(spike cap, bleed cap)` and prints both with which one binds. A better tail measurement makes the spike cap looser, so without the second cap it would have made the advice worse.
 
 Neither module is a signal. They measure risk and detect changes in the generator.
+
+
+## Event-based execution (v10)
+
+`execution.py` replaces the vectorized backtest with one execution path shared by the backtest and live trading. A strategy never touches prices or arithmetic: it sees a `Broker` and places orders, and the same strategy object runs against `BacktestBroker` or a live broker, so anything the backtest refuses live refuses too.
+
+What it models that a vectorized backtest cannot:
+
+- **No look-ahead.** An order placed while tick `t` is handled fills at tick `t+1`. A test feeds a 50% price drop right after the decision and asserts the strategy pays it.
+- **Spread per fill.** Buys at the ask, sells at the bid, charged both ways. A round trip at a flat price costs exactly the spread, asserted to 9 decimals.
+- **Stops gap through.** A stop fills at the first price *past* it, not at it. The test places a 20 bps stop, sends a 150 bps spike, and asserts the realised loss is 150 bps. This is the single behaviour that matters most on Boom and Crash, and it is the one a vectorized backtest always gets wrong in the strategy's favour.
+- **Lot minimum and step.** A size under the minimum is rejected, not rounded up, because a rejected order is not a smaller order.
+- **The size cap is enforced, not advised.** `RiskLimits(max_exposure=...)` takes the governor's cap and the broker refuses anything larger with a reason. A test runs the real case ($20 equity, Boom 500 at 6,048, 0.2 minimum lot, 0.87x cap) and asserts the order is refused and equity is untouched.
+- **Margin and stop-out**, and the session loss cap.
+
+`Result.net_bps` is one net return per closed trade, which is exactly what `risk_sim.py` and `risk_governor.py` take, so a strategy tested here is sized by the same tools with no reformatting.
+
+    python3 research/analysis_checker/execution.py BOOM500 --side sell --equity 20 --min-lot 0.2 --max-exposure 0.87
+    python3 research/analysis_checker/execution.py BOOM500 --side sell --equity 2000 --stop-bps 20 --hold 5
+
+`compare_to_vectorized` reports what the naive backtest would have claimed on the identical trades, which isolates the cost of the gap-through assumption from everything else.
