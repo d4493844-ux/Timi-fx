@@ -282,3 +282,110 @@ class LiveQuotes(unittest.TestCase):
                             ({"history": {"prices": [1.0, 2.0, 9.5]}}, 9.5)):
             with mock.patch.object(cs, "api", lambda req, url, timeout=25, _r=reply: _r):
                 self.assertAlmostEqual(cs.spot_price("stpRNG2"), want, places=6)
+
+
+class ErrorPriority(unittest.TestCase):
+    """A refused connection says nothing about the request; an API error says everything. Reporting the
+    last attempt buried a duration refusal under an HTTP 520 and a line was closed on it."""
+
+    def test_an_api_error_beats_a_transport_failure(self):
+        tried = ["api: TradingDurationNotAllowed: Trading is not offered for this duration.",
+                 "ws: server rejected WebSocket connection: HTTP 520",
+                 "bin: server rejected WebSocket connection: HTTP 520"]
+        self.assertIn("duration", cs.best_error(tried).lower())
+        self.assertNotIn("520", cs.best_error(tried))
+
+    def test_transport_only_still_returns_something(self):
+        self.assertIn("520", cs.best_error(["a: server rejected WebSocket connection: HTTP 520"]))
+
+    def test_the_first_real_error_wins_over_a_later_one(self):
+        tried = ["a: server rejected WebSocket connection: HTTP 520",
+                 "b: InputValidationFailed: symbol",
+                 "c: SomethingElse: nope"]
+        self.assertIn("InputValidationFailed", cs.best_error(tried))
+
+    def test_a_duration_refusal_is_not_reported_as_a_closed_line(self):
+        rows = [{"ticks": 60, "barrier_bps": 25.0, "quoted": False,
+                 "why": "TradingDurationNotAllowed: Trading is not offered for this duration."}]
+        txt = cs.format_quotes(rows, {(60, 25.0): True})
+        self.assertIn("NOT AN ANSWER", txt)
+        self.assertIn("refused the DURATION, not the barrier", txt)
+        self.assertNotIn("That closes this line", txt)
+
+    def test_transport_failure_is_reported_as_no_answer(self):
+        rows = [{"ticks": 60, "barrier_bps": 25.0, "quoted": False,
+                 "why": "server rejected WebSocket connection: HTTP 520"}]
+        txt = cs.format_quotes(rows, {(60, 25.0): True})
+        self.assertIn("NO ANSWER", txt)
+        self.assertNotIn("That closes this line", txt)
+
+    def test_a_genuine_barrier_refusal_does_close_the_line(self):
+        rows = [{"ticks": 60, "barrier_bps": 25.0, "quoted": False,
+                 "why": "BarrierOutOfRange: barrier is outside the allowed range"}]
+        txt = cs.format_quotes(rows, {(60, 25.0): True})
+        self.assertIn("That closes this line", txt)
+        self.assertIn("outside the allowed range", txt)
+
+    def test_classify_separates_the_four_objections(self):
+        self.assertEqual(cs.classify("TradingDurationNotAllowed: not offered for this duration"), "duration")
+        self.assertEqual(cs.classify("BarrierOutOfRange: barrier too far"), "barrier")
+        self.assertEqual(cs.classify("InputValidationFailed: symbol, underlying_symbol"), "symbol")
+        self.assertEqual(cs.classify("server rejected WebSocket connection: HTTP 520"), "unreachable")
+
+    def test_underlying_symbol_is_tried_first(self):
+        seen = []
+
+        def fake(req, url, timeout=25):
+            seen.append("underlying_symbol" in req)
+            raise RuntimeError("TradingDurationNotAllowed: nope")
+
+        with mock.patch.object(cs, "api", fake):
+            cs.quote_barrier("stpRNG2", 60, 25.0, spot=1.0, verbose=False)
+        self.assertTrue(seen[0])
+
+
+class Offers(unittest.TestCase):
+    def test_only_short_tick_durations_are_reported_offered(self):
+        def fake(req, url, timeout=25):
+            if req["duration_unit"] == "t" and req["duration"] <= 10:
+                return {"proposal": {"payout": 1.01, "ask_price": 1.0}}
+            raise RuntimeError("TradingDurationNotAllowed: not offered for this duration")
+
+        with mock.patch.object(cs, "api", fake):
+            durs = cs.probe_offers("stpRNG2", 10000.0, verbose=False)
+        ok = [d for d in durs if d["ok"]]
+        self.assertTrue(all(d["unit"] == "t" and d["n"] <= 10 for d in ok))
+        self.assertTrue(any(d["problem"] == "duration" for d in durs if not d["ok"]))
+
+    def test_an_offered_unreachable_barrier_above_one_is_called_out(self):
+        durs = [{"n": 10, "unit": "t", "ok": True, "why": "", "problem": "", "multiple": 1.0}]
+        bars = [{"barrier_bps": 1.0, "ok": True, "why": "", "problem": "", "multiple": 1.2},
+                {"barrier_bps": 25.0, "ok": True, "why": "", "problem": "", "multiple": 1.03}]
+        txt = cs.format_offers("stpRNG2", 0.1765, durs, bars, (10, "t"))
+        self.assertIn("QUOTED AND UNREACHABLE", txt)
+        self.assertIn("A quote is not a fill", txt)
+
+    def test_when_every_offered_barrier_is_reachable_it_says_so(self):
+        durs = [{"n": 10, "unit": "t", "ok": True, "why": "", "problem": "", "multiple": 1.0}]
+        bars = [{"barrier_bps": 0.5, "ok": True, "why": "", "problem": "", "multiple": 1.1},
+                {"barrier_bps": 25.0, "ok": False, "why": "BarrierOutOfRange", "problem": "barrier"}]
+        txt = cs.format_offers("stpRNG2", 0.1765, durs, bars, (10, "t"))
+        self.assertIn("exist in the arithmetic but not on the menu", txt)
+        self.assertNotIn("QUOTED AND UNREACHABLE", txt)
+
+    def test_no_duration_offered_and_no_duration_objection_blames_the_contract(self):
+        durs = [{"n": 1, "unit": "t", "ok": False, "why": "ContractTypeNotAvailable", "problem": "other"}]
+        txt = cs.format_offers("stpRNG2", 0.1765, durs, None, None)
+        self.assertIn("No duration was accepted", txt)
+        self.assertIn("contract type itself is not offered", txt)
+
+    def test_all_unreachable_gateways_says_nothing_was_tested(self):
+        durs = [{"n": 1, "unit": "t", "ok": False, "why": "HTTP 520", "problem": "unreachable"}]
+        txt = cs.format_offers("stpRNG2", 0.1765, durs, None, None)
+        self.assertIn("nothing was tested", txt)
+
+    def test_the_reach_limit_is_shown_against_the_step_size(self):
+        durs = [{"n": 10, "unit": "t", "ok": True, "why": "", "problem": "", "multiple": 1.0}]
+        bars = [{"barrier_bps": 1.0, "ok": True, "why": "", "problem": "", "multiple": 1.2}]
+        txt = cs.format_offers("stpRNG2", 0.1765, durs, bars, (10, "t"))
+        self.assertIn("1.765 bps", txt)

@@ -267,6 +267,18 @@ GATEWAYS = ["wss://api.derivws.com/trading/v1/options/ws/public",
             "wss://ws.derivws.com/websockets/v3?app_id=1",
             "wss://ws.binaryws.com/websockets/v3?app_id=1"]
 
+# A refused connection says nothing about the request; an API error says everything. Reporting the LAST
+# attempt buried "TradingDurationNotAllowed" - the symbol, contract type and barrier were all accepted and
+# only the duration was wrong - under an HTTP 520 from a dead gateway, and a line was closed on it.
+TRANSPORT = ("520", "502", "503", "timed out", "rejected WebSocket", "onnection")
+
+
+def best_error(tried) -> str:
+    """The most informative failure: an answer from the API beats a failure to reach it."""
+    msgs = [t.split(": ", 1)[-1].strip() for t in tried if ": " in t]
+    real = [m for m in msgs if not any(k in m for k in TRANSPORT)]
+    return (real or msgs or ["no reply"])[0]
+
 
 def api(request: Dict, url: Optional[str] = None, timeout: int = 25) -> Dict:
     """One request against one gateway. Raises with the API's own message, never a paraphrase."""
@@ -383,7 +395,7 @@ def spot_price(symbol: str, verbose: bool = False) -> float:
 
 
 def quote_barrier(symbol: str, ticks: int, barrier_bps: float, spot: float, side: str = "NOTOUCH",
-                  verbose: bool = True) -> Dict:
+                  verbose: bool = True, unit: str = "t") -> Dict:
     """Ask Deriv to price one barrier contract. Returns what it said, including a refusal.
 
     A refusal is a real answer here, not a failure: if Deriv will not quote an unreachable barrier then the
@@ -391,15 +403,15 @@ def quote_barrier(symbol: str, ticks: int, barrier_bps: float, spot: float, side
     offset = spot * barrier_bps / 1e4
     bar = f"{'+' if side in ('NOTOUCH', 'ONETOUCH') else ''}{offset:.{max(0, 6)}f}"
     base = {"proposal": 1, "amount": 1, "basis": "stake", "contract_type": side,
-            "currency": "USD", "duration": int(ticks), "duration_unit": "t", "barrier": bar}
-    variants = [dict(base, symbol=symbol),
-                dict(base, underlying_symbol=symbol),
+            "currency": "USD", "duration": int(ticks), "duration_unit": unit, "barrier": bar}
+    variants = [dict(base, underlying_symbol=symbol),
+                dict(base, symbol=symbol),
                 dict(base, symbol=symbol, product_type="basic")]
     msg, tried = try_api(variants, verbose=verbose)
     out = {"symbol": symbol, "ticks": ticks, "barrier_bps": barrier_bps, "side": side,
            "offset": offset, "spot": spot, "tried": tried}
     if msg is None:
-        out.update({"quoted": False, "why": tried[-1].split(": ", 1)[-1] if tried else "no reply"})
+        out.update({"quoted": False, "why": best_error(tried)})
         return out
     p = msg.get("proposal") or {}
     payout = p.get("payout")
@@ -440,10 +452,19 @@ def format_quotes(rows: List[Dict], impossible: Dict) -> str:
     L.append("")
     n_imp = sum(1 for r in rows if impossible.get((r["ticks"], r["barrier_bps"]), False))
     n_q = sum(1 for r in rows if r["quoted"] and impossible.get((r["ticks"], r["barrier_bps"]), False))
-    if n_imp and n_q == 0:
-        L += [f"Deriv quoted none of the {n_imp} unreachable barriers.",
+    whys = [r.get("why", "") for r in rows if not r["quoted"]]
+    joined = " ".join(whys)
+    if n_imp and n_q == 0 and "uration" in joined:
+        L += ["NOT AN ANSWER. Deriv refused the DURATION, not the barrier: the symbol, the contract type and",
+              "the barrier were all accepted. This says nothing about whether an unreachable barrier can be",
+              "quoted, only that this duration is not offered. Run the offers command to find what is."]
+    elif n_imp and n_q == 0 and whys and all(any(k in w for k in TRANSPORT) for w in whys):
+        L += ["NO ANSWER. Every attempt failed to reach a gateway, so nothing was tested. Retry."]
+    elif n_imp and n_q == 0:
+        L += [f"Deriv quoted none of the {n_imp} unreachable barriers, and refused on their own terms:",
+              "  " + best_error(["x: " + w for w in whys]),
               "That closes this line. The arithmetic is still correct and still certain, but a certainty you",
-              "cannot take a position in is not an edge. No amount of further work on step sizes changes it."]
+              "cannot take a position in is not an edge."]
     elif riskless:
         best, m = max(riskless, key=lambda x: x[1])
         L += [f"{len(riskless)} unreachable barrier(s) quoted above certainty. Best: {best['ticks']} ticks at "
@@ -456,10 +477,107 @@ def format_quotes(rows: List[Dict], impossible: Dict) -> str:
     return "\n".join(L)
 
 
+# ---------------------------------------------------------------- what is actually offered
+
+DURATIONS = [(n, "t") for n in (1, 2, 3, 5, 8, 10, 15, 20, 30, 60)] + \
+            [(15, "s"), (30, "s"), (60, "s"), (120, "s"), (5, "m"), (15, "m"), (60, "m"), (1, "h")]
+PROBE_BARRIERS = (0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0)
+
+
+def classify(why: str) -> str:
+    """Which part of the request Deriv objected to. The distinction decides what to try next."""
+    w = why.lower()
+    if any(k in w for k in ("520", "502", "503", "timed out", "websocket", "onnection")):
+        return "unreachable"
+    if "duration" in w:
+        return "duration"
+    if "barrier" in w:
+        return "barrier"
+    if "contract" in w and "type" in w:
+        return "contract type"
+    if "symbol" in w or "underlying" in w:
+        return "symbol"
+    return "other"
+
+
+def probe_offers(symbol: str, spot: float, side: str = "NOTOUCH", barrier_bps: float = 10.0,
+                 durations=DURATIONS, verbose: bool = False) -> List[Dict]:
+    """Which durations this contract is offered for, by asking one at a time.
+
+    A quote request carries a symbol, a contract type, a duration and a barrier, and Deriv refuses the
+    whole thing naming only the first problem it finds. So a single refusal cannot tell you which part was
+    wrong, and the only way to learn what is on offer is to vary one part at a time."""
+    out = []
+    for n, unit in durations:
+        r = quote_barrier(symbol, n, barrier_bps, spot, side, verbose=verbose, unit=unit)
+        out.append({"n": n, "unit": unit, "ok": r["quoted"],
+                    "why": r.get("why", ""), "problem": "" if r["quoted"] else classify(r.get("why", "")),
+                    "multiple": r.get("multiple")})
+    return out
+
+
+def probe_barrier_range(symbol: str, spot: float, n: int, unit: str, side: str = "NOTOUCH",
+                        barriers=PROBE_BARRIERS, verbose: bool = False) -> List[Dict]:
+    """At a duration Deriv accepts, which barriers does it accept?"""
+    out = []
+    for b in barriers:
+        r = quote_barrier(symbol, n, b, spot, side, verbose=verbose, unit=unit)
+        out.append({"barrier_bps": b, "ok": r["quoted"], "why": r.get("why", ""),
+                    "problem": "" if r["quoted"] else classify(r.get("why", "")),
+                    "multiple": r.get("multiple")})
+    return out
+
+
+def format_offers(symbol: str, step_bps: float, durs: List[Dict], bars: Optional[List[Dict]],
+                  at: Optional[tuple]) -> str:
+    L = [f"WHAT DERIV OFFERS   {symbol}   step {step_bps:.4f} bps", "",
+         "duration     offered   objection"]
+    for d in durs:
+        L.append(f"{d['n']:>5} {d['unit']}     {'yes' if d['ok'] else 'no':>7}   {d['problem']}")
+    ok = [d for d in durs if d["ok"]]
+    if not ok:
+        probs = {d["problem"] for d in durs}
+        L += ["", "No duration was accepted."]
+        if probs == {"unreachable"}:
+            L.append("Every attempt failed to reach a gateway, so nothing was tested. Retry.")
+        else:
+            L.append(f"Objections seen: {', '.join(sorted(p for p in probs if p))}. If none of them is about "
+                     "the duration,")
+            L.append("the contract type itself is not offered on this symbol.")
+        return "\n".join(L)
+    L += ["", f"{len(ok)} duration(s) offered: " + ", ".join(f"{d['n']}{d['unit']}" for d in ok)]
+    if bars and at:
+        n, unit = at
+        reach = n * step_bps if unit == "t" else None
+        L += ["", f"barriers at {n}{unit}" + (f" (the price cannot move more than {reach:.3f} bps in {n} "
+                                              f"ticks)" if reach else ""), "",
+              "barrier   offered   reachable   payout per 1 staked"]
+        money = []
+        for b in bars:
+            r = "-" if reach is None else ("no" if b["barrier_bps"] > reach else "yes")
+            pay = f"{b['multiple']:.4f}" if b["ok"] and b.get("multiple") else "-"
+            L.append(f"{b['barrier_bps']:>7.1f}   {'yes' if b['ok'] else 'no':>7}   {r:>9}   {pay:>19}"
+                     + ("" if b["ok"] else f"   {b['problem']}"))
+            if b["ok"] and r == "no" and b.get("multiple", 0) > 1.0:
+                money.append(b)
+        L.append("")
+        if money:
+            best = max(money, key=lambda x: x["multiple"])
+            L += [f"QUOTED AND UNREACHABLE: {best['barrier_bps']:.1f} bps at {n}{unit} pays "
+                  f"{best['multiple']:.4f} per 1 staked on a no-touch that cannot lose.",
+                  "Place ONE minimum-size trade and let it settle before anything else. A quote is not a fill."]
+        elif reach is not None and all(b["barrier_bps"] <= reach or not b["ok"] for b in bars):
+            L += ["Every barrier Deriv offers at this duration is reachable, so none of them is a certainty.",
+                  "That is the answer: the unreachable barriers exist in the arithmetic but not on the menu."]
+        else:
+            L += ["No unreachable barrier was both offered and priced above 1.0000."]
+    return "\n".join(L)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("models", "list", "scan", "step", "quote"):
+    for name in ("models", "list", "scan", "step", "quote", "offers"):
         s = sub.add_parser(name)
         s.add_argument("--symbol", default="BOOM500")
         s.add_argument("--pages", type=int, default=40)
@@ -472,6 +590,27 @@ def main(argv=None) -> None:
         s.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
 
+    if a.cmd == "offers":
+        from analysis_checker import predictability as prd
+        from analysis_checker import tick_scalp as ts
+        print(f"{a.symbol}: loading ticks to measure the step size ...", flush=True)
+        sd = prd.step_size(ts.load_ticks(a.symbol, min(a.pages, 10))["p"])
+        step = sd.get("step_bps", 0.0)
+        spot = spot_price(a.symbol, verbose=not a.quiet)
+        print(f"spot {spot}, step {step:.4f} bps")
+        print("probing durations ...", flush=True)
+        durs = probe_offers(a.symbol, spot, a.side, verbose=not a.quiet)
+        ok = [d for d in durs if d["ok"]]
+        bars, at = None, None
+        if ok:
+            tick_ok = [d for d in ok if d["unit"] == "t"]
+            pick = max(tick_ok, key=lambda d: d["n"]) if tick_ok else ok[0]
+            at = (pick["n"], pick["unit"])
+            print(f"probing barriers at {at[0]}{at[1]} ...", flush=True)
+            bars = probe_barrier_range(a.symbol, spot, at[0], at[1], a.side, verbose=not a.quiet)
+        print()
+        print(format_offers(a.symbol, step, durs, bars, at))
+        return
     if a.cmd == "quote":
         from analysis_checker import predictability as prd
         from analysis_checker import tick_scalp as ts
