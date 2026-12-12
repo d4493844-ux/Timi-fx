@@ -139,3 +139,73 @@ class Report(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def intraday(days=300, gran=3600, seed=1, vol_bps=18.0, east_bps=0.0, start=2000.0,
+             east=(1, 8)):
+    """Hourly bars with an optional drift planted only in the eastern hours."""
+    n = days * (86400 // gran)
+    e = START + np.arange(n) * gran
+    rng = np.random.default_rng(seed)
+    r = rng.normal(0, vol_bps / 1e4, n)
+    if east_bps:
+        h = (e // 3600 % 24).astype(int)
+        m = (h >= east[0]) & (h < east[1])
+        r[m] += east_bps / 1e4 / (east[1] - east[0])
+        r[~m] -= east_bps / 1e4 / (24 - (east[1] - east[0]))
+    return e, start * np.exp(np.cumsum(r))
+
+
+class HourProfile(unittest.TestCase):
+    def test_every_hour_gets_a_bucket_and_a_floor(self):
+        prof = ss.hour_profile(*intraday(300, seed=20))
+        self.assertEqual(len(prof["hours"]), 24)
+        for v in prof["hours"].values():
+            self.assertGreater(v["detectable_bps"], 0)
+            self.assertAlmostEqual(v["detectable_bps"], 1.96 * v["se_bps"], places=9)
+
+    def test_a_flat_series_shows_no_hat(self):
+        prof = ss.hour_profile(*intraday(300, seed=21))
+        c = ss.session_contrast(prof, range(1, 8), [h for h in range(24) if not 1 <= h < 8])
+        self.assertLess(abs(c["t"]), 2.5)
+        self.assertIn("No hat shape", ss.format_profile(prof, "XAUUSD"))
+
+    def test_a_planted_hat_is_found_in_the_right_hours(self):
+        prof = ss.hour_profile(*intraday(400, seed=22, east_bps=30.0))
+        c = ss.session_contrast(prof, range(1, 8), [h for h in range(24) if not 1 <= h < 8])
+        self.assertGreater(c["diff_bps"], 0)
+        self.assertGreater(c["t"], 3.0)
+        self.assertIn("A hat shape is present", ss.format_profile(prof, "XAUUSD"))
+
+    def test_the_planted_hours_are_the_positive_ones(self):
+        prof = ss.hour_profile(*intraday(400, seed=23, east_bps=40.0))
+        east = [prof["hours"][h]["mean_bps"] for h in range(1, 8)]
+        rest = [prof["hours"][h]["mean_bps"] for h in range(9, 24)]
+        self.assertGreater(min(east), max(rest))
+
+    def test_a_hat_planted_elsewhere_does_not_read_as_eastern(self):
+        prof = ss.hour_profile(*intraday(400, seed=24, east_bps=30.0, east=(14, 20)))
+        c = ss.session_contrast(prof, range(1, 8), [h for h in range(24) if not 1 <= h < 8])
+        self.assertLess(c["t"], 0)
+
+    def test_returns_across_a_market_closure_are_dropped(self):
+        e, c = intraday(100, seed=25)
+        keep = ~((e // 3600 % 24 >= 20) | (e // 3600 % 24 < 2))     # punch a nightly hole
+        e2, c2 = e[keep], c[keep]
+        prof = ss.hour_profile(e2, c2)
+        self.assertNotIn(2, prof["hours"])          # the bar after the gap carries no usable return
+
+    def test_too_little_data_is_refused(self):
+        with self.assertRaises(ValueError):
+            ss.hour_profile(np.arange(10) * 3600.0, np.full(10, 100.0))
+
+    def test_the_contrast_adds_errors_in_quadrature(self):
+        prof = ss.hour_profile(*intraday(300, seed=26))
+        c = ss.session_contrast(prof, [1, 2], [10, 11])
+        want = np.sqrt(sum(prof["hours"][h]["se_bps"] ** 2 for h in (1, 2, 10, 11)))
+        self.assertAlmostEqual(c["se_bps"], want, places=9)
+
+    def test_the_report_warns_that_one_hour_means_little(self):
+        txt = ss.format_profile(ss.hour_profile(*intraday(300, seed=27)), "XAUUSD")
+        self.assertIn("would by chance alone", txt)
+        self.assertIn("run of neighbouring hours", txt)

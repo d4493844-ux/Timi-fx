@@ -164,12 +164,106 @@ def format_study(r: Dict, symbol: str) -> str:
     return "\n".join(L)
 
 
+# ---------------------------------------------------------------- hour of day
+
+ASIAN_UTC = (1, 8)        # Shanghai Gold Exchange runs 01:00-07:30 UTC; India overlaps it
+
+
+def hour_profile(epoch: Sequence[float], close: Sequence[float], tz_offset: int = 0) -> Dict:
+    """Mean return in each clock hour, with a detection floor for each one.
+
+    Donati and Jung describe gold as having a "hat-shaped" day: rising through eastern trading hours and
+    falling the rest. Testing one guessed session boundary would be a single test on a shape nobody has
+    pinned down. Profiling all 24 hours instead tests the shape itself, and a real hat shows up as adjacent
+    hours agreeing - which is far harder to produce by chance than one hour clearing a threshold."""
+    e, c = np.asarray(epoch, float), np.asarray(close, float)
+    k = np.argsort(e)
+    e, c = e[k], c[k]
+    good = np.isfinite(c) & (c > 0)
+    e, c = e[good], c[good]
+    if len(e) < 48:
+        raise ValueError(f"only {len(e)} usable bars; this needs intraday history")
+    r = np.diff(np.log(c))
+    te = e[1:]
+    gap = float(np.median(np.diff(e)))
+    r = np.where(np.diff(e) > 4 * gap, np.nan, r)        # drop returns that span a market closure
+    hours = ((te + tz_offset * 3600) // 3600 % 24).astype(int)
+    daykey = ((te + tz_offset * 3600) // 86400).astype(int)
+    out = {}
+    for h in range(24):
+        m = (hours == h) & np.isfinite(r)
+        if m.sum() < 20:
+            continue
+        per_day: Dict[int, float] = {}
+        for d, v in zip(daykey[m], r[m]):
+            per_day[int(d)] = per_day.get(int(d), 0.0) + float(v)
+        a = np.array(list(per_day.values()))
+        se = float(a.std(ddof=1) / np.sqrt(len(a))) if len(a) > 1 else float("nan")
+        out[h] = {"n": len(a), "mean_bps": float(a.mean()) * 1e4, "se_bps": se * 1e4,
+                  "t": float(a.mean()) / se if se > 0 else 0.0, "detectable_bps": 1.96 * se * 1e4}
+    return {"hours": out, "gran_sec": gap, "tz_offset": tz_offset}
+
+
+def session_contrast(prof: Dict, a_hours: Sequence[int], b_hours: Sequence[int]) -> Dict:
+    """Does one block of hours beat another? Summed, with the standard errors added in quadrature."""
+    h = prof["hours"]
+    a = [h[x] for x in a_hours if x in h]
+    b = [h[x] for x in b_hours if x in h]
+    if not a or not b:
+        return {"ok": False}
+    ma, mb = sum(x["mean_bps"] for x in a), sum(x["mean_bps"] for x in b)
+    sa = float(np.sqrt(sum(x["se_bps"] ** 2 for x in a)))
+    sb = float(np.sqrt(sum(x["se_bps"] ** 2 for x in b)))
+    se = float(np.sqrt(sa ** 2 + sb ** 2))
+    return {"ok": True, "a_bps": ma, "b_bps": mb, "diff_bps": ma - mb, "se_bps": se,
+            "t": (ma - mb) / se if se > 0 else 0.0, "detectable_bps": 1.96 * se,
+            "a_hours": len(a), "b_hours": len(b)}
+
+
+def format_profile(prof: Dict, symbol: str, asian=ASIAN_UTC) -> str:
+    h = prof["hours"]
+    if not h:
+        return f"{symbol}: no hour had enough observations."
+    L = [f"HOUR OF DAY  {symbol}   {prof['gran_sec'] / 60:.0f}-minute bars, UTC",
+         "hour    days    mean      floor      t"]
+    for k in sorted(h):
+        v = h[k]
+        bar = "#" * min(28, int(abs(v["mean_bps"]) * 4))
+        L.append(f"{k:02d}:00  {v['n']:>5}  {v['mean_bps']:+7.3f}  +/-{v['detectable_bps']:5.2f}  "
+                 f"{v['t']:+5.2f}  {bar}")
+    east = list(range(asian[0], asian[1]))
+    rest = [x for x in range(24) if x not in east]
+    c = session_contrast(prof, east, rest)
+    L.append("")
+    if c["ok"]:
+        L += [f"eastern hours {asian[0]:02d}:00-{asian[1]:02d}:00 UTC  {c['a_bps']:+7.3f} bps",
+              f"the rest of the day                {c['b_bps']:+7.3f} bps",
+              f"difference                         {c['diff_bps']:+7.3f} bps  (t {c['t']:+5.2f}); "
+              f"this sample resolves a gap above {c['detectable_bps']:.2f} bps"]
+        if abs(c["t"]) < 2:
+            L += ["No hat shape at this resolution. Either it is not there or the sample is too small; the",
+                  "floor above says which."]
+        else:
+            L += ["A hat shape is present. Check that the eastern hours agree with each other in the table",
+                  "above rather than one hour carrying the whole block, and re-run on a different stretch."]
+    hits = sum(1 for v in h.values() if abs(v["t"]) > 1.96)
+    L += ["", f"{hits} of {len(h)} hours individually clear t = 1.96; about {len(h) * 0.05:.1f} would by "
+              f"chance alone.",
+          "One hour clearing means little. A run of neighbouring hours pointing the same way means a lot."]
+    return "\n".join(L)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--symbol", default="GLD", help="Yahoo ticker; GLD has a real New York session")
     ap.add_argument("--csv", help="a daily OHLC csv instead of downloading")
     ap.add_argument("--cost-bps", type=float, default=3.0, help="round trip in bps")
     ap.add_argument("--start", default="2004-11-18", help="GLD's first day")
+    ap.add_argument("--hours", action="store_true",
+                    help="hour-of-day profile instead; needs intraday bars via --deriv or --csv")
+    ap.add_argument("--deriv", help="Deriv symbol for intraday bars, e.g. frxXAUUSD")
+    ap.add_argument("--gran", type=int, default=3600)
+    ap.add_argument("--pages", type=int, default=30)
     a = ap.parse_args(argv)
     from analysis_checker import candles, trials
     if a.csv:
@@ -187,6 +281,18 @@ def main(argv=None) -> None:
             df.columns = df.columns.get_level_values(0)
         d = {"epoch": np.array([t.timestamp() for t in df.index]),
              "open": df["Open"].to_numpy(float), "close": df["Close"].to_numpy(float)}
+    if a.hours or a.deriv:
+        if a.deriv:
+            from analysis_checker import walk_forward as wf
+            print(f"loading {a.deriv} {a.gran}s candles ...", flush=True)
+            d = wf.load_bars(a.deriv, a.gran, a.pages)
+        prof = hour_profile(d["epoch"], d["close"])
+        trials.record(f"hour profile {a.deriv or a.symbol}", 24)
+        print()
+        print(format_profile(prof, a.deriv or a.symbol))
+        print()
+        print(trials.line())
+        return
     r = study(d["epoch"], d["open"], d["close"], a.cost_bps)
     trials.record(f"session study {a.symbol}", 4)
     print()
