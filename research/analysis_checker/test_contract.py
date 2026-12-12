@@ -373,11 +373,13 @@ class Offers(unittest.TestCase):
         self.assertIn("exist in the arithmetic but not on the menu", txt)
         self.assertNotIn("QUOTED AND UNREACHABLE", txt)
 
-    def test_no_duration_offered_and_no_duration_objection_blames_the_contract(self):
-        durs = [{"n": 1, "unit": "t", "ok": False, "why": "ContractTypeNotAvailable", "problem": "other"}]
+    def test_an_explicit_contract_type_objection_is_named(self):
+        why = "ContractTypeNotAvailable: not offered"
+        self.assertEqual(cs.classify(why), "contract type")      # the realistic classification
+        durs = [{"n": 1, "unit": "t", "ok": False, "why": why, "problem": cs.classify(why)}]
         txt = cs.format_offers("stpRNG2", 0.1765, durs, None, None)
         self.assertIn("No duration was accepted", txt)
-        self.assertIn("contract type itself is not offered", txt)
+        self.assertIn("contract type itself: it is not offered", txt)
 
     def test_all_unreachable_gateways_says_nothing_was_tested(self):
         durs = [{"n": 1, "unit": "t", "ok": False, "why": "HTTP 520", "problem": "unreachable"}]
@@ -389,3 +391,52 @@ class Offers(unittest.TestCase):
         bars = [{"barrier_bps": 1.0, "ok": True, "why": "", "problem": "", "multiple": 1.2}]
         txt = cs.format_offers("stpRNG2", 0.1765, durs, bars, (10, "t"))
         self.assertIn("1.765 bps", txt)
+
+
+class EveryDurationRefused(unittest.TestCase):
+    """Deriv answers "TradingDurationNotAllowed" even when the real answer is that the contract does not
+    exist on the symbol. The pattern says what the label does not."""
+
+    def _durs(self, problem="duration"):
+        out = []
+        for n, u in [(1, "t"), (5, "t"), (10, "t"), (60, "t"), (60, "s"), (5, "m"), (1, "h")]:
+            out.append({"n": n, "unit": u, "ok": False, "why": "TradingDurationNotAllowed",
+                        "problem": problem})
+        return out
+
+    def test_every_duration_refused_means_the_contract_is_absent(self):
+        txt = cs.format_offers("stpRNG2", 0.1765, self._durs(), None, None)
+        self.assertIn("NOT OFFERED ON THIS SYMBOL", txt)
+        self.assertIn("reporting it under the wrong label", txt)
+
+    def test_it_does_not_say_that_when_only_ticks_were_tried(self):
+        durs = [{"n": n, "unit": "t", "ok": False, "why": "x", "problem": "duration"} for n in (1, 5, 10)]
+        self.assertNotIn("NOT OFFERED ON THIS SYMBOL", cs.format_offers("x", 0.1, durs, None, None))
+
+    def test_a_single_accepted_duration_stops_that_conclusion(self):
+        durs = self._durs()
+        durs[1]["ok"] = True
+        durs[1]["problem"] = ""
+        self.assertNotIn("NOT OFFERED ON THIS SYMBOL", cs.format_offers("x", 0.1, durs, None, None))
+
+    def test_all_unreachable_is_still_reported_as_untested(self):
+        txt = cs.format_offers("x", 0.1, self._durs("unreachable"), None, None)
+        self.assertIn("nothing was tested", txt)
+        self.assertNotIn("NOT OFFERED ON THIS SYMBOL", txt)
+
+    def test_a_dead_gateway_is_dialled_once_and_then_skipped(self):
+        cs._DEAD.clear()
+        calls = []
+
+        def fake(req, url, timeout=25):
+            calls.append(url)
+            if "binaryws" in url or "ws.derivws" in url:
+                raise RuntimeError("server rejected WebSocket connection: HTTP 520")
+            raise RuntimeError("TradingDurationNotAllowed: nope")
+
+        with mock.patch.object(cs, "api", fake):
+            for _ in range(3):
+                cs.try_api([{"a": 1}, {"b": 2}], verbose=False)
+        dead_calls = [u for u in calls if "binaryws" in u or "ws.derivws" in u]
+        self.assertLessEqual(len(dead_calls), 2, f"re-dialled dead gateways {len(dead_calls)} times")
+        cs._DEAD.clear()

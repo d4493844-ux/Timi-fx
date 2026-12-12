@@ -303,6 +303,9 @@ def api(request: Dict, url: Optional[str] = None, timeout: int = 25) -> Dict:
     return asyncio.run(go())
 
 
+_DEAD: set = set()          # gateways that refused the connection in this run
+
+
 def try_api(request_variants: List[Dict], urls: Optional[Sequence[str]] = None,
             verbose: bool = True) -> Tuple[Optional[Dict], List[str]]:
     """Every combination of request shape and gateway, collecting what each one actually said.
@@ -311,16 +314,25 @@ def try_api(request_variants: List[Dict], urls: Optional[Sequence[str]] = None,
     nothing. Reporting the real errors is the difference between "check the code" and knowing whether the
     endpoint exists, the symbol is wrong, or the gateway does not serve that call."""
     tried: List[str] = []
-    for url in (urls or GATEWAYS):
+    live = [u for u in (urls or GATEWAYS) if u not in _DEAD] or list(urls or GATEWAYS)
+    for url in live:
         host = url.split("//")[-1].split("/")[0]
         for req in request_variants:
             label = f"{host} {','.join(k for k in req if k not in ('passthrough',))}"
             try:
                 msg = api(req, url)
             except Exception as e:
-                tried.append(f"  {label}: {str(e)[:95]}")
+                msg = str(e)
+                tried.append(f"  {label}: {msg[:95]}")
                 if verbose:
-                    print(f"    tried {label} -> {str(e)[:80]}", flush=True)
+                    print(f"    tried {label} -> {msg[:80]}", flush=True)
+                if any(k in msg for k in TRANSPORT):
+                    # the host is unreachable, not the request wrong: stop dialling it this run
+                    _DEAD.add(url)
+                    if verbose:
+                        print(f"    ({host} is unreachable; skipping it for the rest of this run)",
+                              flush=True)
+                    break
                 continue
             tried.append(f"  {label}: replied with keys {sorted(msg)[:6]}")
             if verbose:
@@ -537,13 +549,21 @@ def format_offers(symbol: str, step_bps: float, durs: List[Dict], bars: Optional
     ok = [d for d in durs if d["ok"]]
     if not ok:
         probs = {d["problem"] for d in durs}
-        L += ["", "No duration was accepted."]
+        units = {d["unit"] for d in durs}
+        L += ["", f"No duration was accepted, across {len(durs)} tried."]
         if probs == {"unreachable"}:
             L.append("Every attempt failed to reach a gateway, so nothing was tested. Retry.")
+        elif probs == {"duration"} and len(units) > 1:
+            # Deriv names the duration even when the real answer is that the contract does not exist here.
+            # Nothing from the shortest tick to the longest time window being allowed is not a duration
+            # problem; it is the contract type being absent, reported under the wrong label.
+            L += ["Every one was refused as a duration, from the shortest tick to the longest time window.",
+                  "That is not a duration problem. THIS CONTRACT TYPE IS NOT OFFERED ON THIS SYMBOL, and",
+                  "Deriv is reporting it under the wrong label. There is nothing here to price or to quote."]
+        elif probs == {"contract type"}:
+            L.append("Deriv named the contract type itself: it is not offered on this symbol.")
         else:
-            L.append(f"Objections seen: {', '.join(sorted(p for p in probs if p))}. If none of them is about "
-                     "the duration,")
-            L.append("the contract type itself is not offered on this symbol.")
+            L.append(f"Objections seen: {', '.join(sorted(p for p in probs if p))}.")
         return "\n".join(L)
     L += ["", f"{len(ok)} duration(s) offered: " + ", ".join(f"{d['n']}{d['unit']}" for d in ok)]
     if bars and at:
