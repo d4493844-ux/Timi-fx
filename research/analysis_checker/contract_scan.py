@@ -365,10 +365,101 @@ def format_contracts(rows: List[Dict], symbol: str) -> str:
     return "\n".join(L)
 
 
+# ---------------------------------------------------------------- live quotes
+
+def spot_price(symbol: str, verbose: bool = False) -> float:
+    """Current quote, needed to turn a barrier in bps into the absolute offset Deriv wants."""
+    msg, tried = try_api([{"ticks": symbol}, {"ticks": symbol, "subscribe": 0},
+                          {"ticks_history": symbol, "count": 1, "end": "latest", "style": "ticks"}],
+                         verbose=verbose)
+    if msg is None:
+        raise RuntimeError("could not read a spot price. What each gateway said:\n" + "\n".join(tried))
+    if isinstance(msg.get("tick"), dict) and msg["tick"].get("quote") is not None:
+        return float(msg["tick"]["quote"])
+    h = msg.get("history") or {}
+    if h.get("prices"):
+        return float(h["prices"][-1])
+    raise RuntimeError(f"a gateway replied but carried no price. Keys: {sorted(msg)}")
+
+
+def quote_barrier(symbol: str, ticks: int, barrier_bps: float, spot: float, side: str = "NOTOUCH",
+                  verbose: bool = True) -> Dict:
+    """Ask Deriv to price one barrier contract. Returns what it said, including a refusal.
+
+    A refusal is a real answer here, not a failure: if Deriv will not quote an unreachable barrier then the
+    arithmetic, however certain, cannot be turned into a position, and the line closes."""
+    offset = spot * barrier_bps / 1e4
+    bar = f"{'+' if side in ('NOTOUCH', 'ONETOUCH') else ''}{offset:.{max(0, 6)}f}"
+    base = {"proposal": 1, "amount": 1, "basis": "stake", "contract_type": side,
+            "currency": "USD", "duration": int(ticks), "duration_unit": "t", "barrier": bar}
+    variants = [dict(base, symbol=symbol),
+                dict(base, underlying_symbol=symbol),
+                dict(base, symbol=symbol, product_type="basic")]
+    msg, tried = try_api(variants, verbose=verbose)
+    out = {"symbol": symbol, "ticks": ticks, "barrier_bps": barrier_bps, "side": side,
+           "offset": offset, "spot": spot, "tried": tried}
+    if msg is None:
+        out.update({"quoted": False, "why": tried[-1].split(": ", 1)[-1] if tried else "no reply"})
+        return out
+    p = msg.get("proposal") or {}
+    payout = p.get("payout")
+    if payout is None:
+        out.update({"quoted": False, "why": f"replied with no payout; keys {sorted(msg)}"})
+        return out
+    out.update({"quoted": True, "payout": float(payout), "ask": float(p.get("ask_price", 1.0)),
+                "display": p.get("longcode", "")})
+    out["multiple"] = out["payout"] / out["ask"] if out["ask"] else float("nan")
+    return out
+
+
+def format_quotes(rows: List[Dict], impossible: Dict) -> str:
+    """impossible maps (ticks, barrier_bps) -> True when no path can reach the barrier."""
+    L = ["LIVE QUOTES ON UNREACHABLE BARRIERS", "",
+         "ticks  barrier   reachable   Deriv quoted   payout per 1 staked   verdict"]
+    riskless = []
+    for r in rows:
+        key = (r["ticks"], r["barrier_bps"])
+        imp = impossible.get(key, False)
+        reach = "no" if imp else "yes"
+        if not r["quoted"]:
+            v = "refused" if imp else "refused"
+            L.append(f"{r['ticks']:>5}  {r['barrier_bps']:>6.1f}   {reach:>9}   {'no':>12}   "
+                     f"{'-':>19}   {v}")
+            L.append(f"         {r['why'][:90]}")
+            continue
+        m = r["multiple"]
+        if imp and m > 1.0:
+            v = "RISKLESS PROFIT"
+            riskless.append((r, m))
+        elif imp:
+            v = "priced at or below certainty"
+        else:
+            v = "reachable, ordinary bet"
+        L.append(f"{r['ticks']:>5}  {r['barrier_bps']:>6.1f}   {reach:>9}   {'yes':>12}   "
+                 f"{m:>19.4f}   {v}")
+    L.append("")
+    n_imp = sum(1 for r in rows if impossible.get((r["ticks"], r["barrier_bps"]), False))
+    n_q = sum(1 for r in rows if r["quoted"] and impossible.get((r["ticks"], r["barrier_bps"]), False))
+    if n_imp and n_q == 0:
+        L += [f"Deriv quoted none of the {n_imp} unreachable barriers.",
+              "That closes this line. The arithmetic is still correct and still certain, but a certainty you",
+              "cannot take a position in is not an edge. No amount of further work on step sizes changes it."]
+    elif riskless:
+        best, m = max(riskless, key=lambda x: x[1])
+        L += [f"{len(riskless)} unreachable barrier(s) quoted above certainty. Best: {best['ticks']} ticks at "
+              f"{best['barrier_bps']:.1f} bps paying {m:.4f} per 1 staked.",
+              "Before risking anything: place ONE minimum-size trade and let it settle. A quote is not a fill,",
+              "and the gap between them is where this kind of thing usually dies."]
+    elif n_q:
+        L += [f"Deriv quoted {n_q} of {n_imp} unreachable barriers, none above 1.0000.",
+              "It prices a certainty as a certainty, so there is nothing to collect."]
+    return "\n".join(L)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("models", "list", "scan", "step"):
+    for name in ("models", "list", "scan", "step", "quote"):
         s = sub.add_parser(name)
         s.add_argument("--symbol", default="BOOM500")
         s.add_argument("--pages", type=int, default=40)
@@ -377,8 +468,27 @@ def main(argv=None) -> None:
         s.add_argument("--tick-seconds", type=float, default=1.0)
         s.add_argument("--ticks", default="60,300,900")
         s.add_argument("--barriers", default="10,25,50,100")
+        s.add_argument("--side", default="NOTOUCH", help="NOTOUCH or ONETOUCH")
+        s.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
 
+    if a.cmd == "quote":
+        from analysis_checker import predictability as prd
+        from analysis_checker import tick_scalp as ts
+        print(f"{a.symbol}: loading ticks to measure the step size ...", flush=True)
+        sd = prd.step_size(ts.load_ticks(a.symbol, min(a.pages, 10))["p"])
+        if not sd.get("deterministic"):
+            raise SystemExit(f"{a.symbol} does not move in fixed steps; nothing here is exactly impossible")
+        spot = spot_price(a.symbol, verbose=not a.quiet)
+        print(f"spot {spot}, step {sd['step_bps']:.4f} bps")
+        rows, imp = [], {}
+        for t in [int(x) for x in a.ticks.split(",")]:
+            for b in [float(x) for x in a.barriers.split(",")]:
+                imp[(t, b)] = exact_step_contract(sd["step_bps"], t, b)["impossible"]
+                rows.append(quote_barrier(a.symbol, t, b, spot, a.side, verbose=not a.quiet))
+        print()
+        print(format_quotes(rows, imp))
+        return
     if a.cmd == "step":
         from analysis_checker import predictability as prd
         from analysis_checker import tick_scalp as ts

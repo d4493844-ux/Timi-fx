@@ -2,6 +2,7 @@ import math
 import os
 import sys
 import unittest
+from unittest import mock
 
 os.environ["TIMI_TRIAL_LOG"] = "off"    # tests must not write to the real trial ledger
 
@@ -206,3 +207,78 @@ class Diagnostics(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveQuotes(unittest.TestCase):
+    """The deciding test: an unreachable barrier is only an edge if Deriv will quote it."""
+
+    def _rows(self, quoted, multiple=1.0):
+        return [{"symbol": "stpRNG2", "ticks": 60, "barrier_bps": 25.0, "side": "NOTOUCH",
+                 "quoted": quoted, "payout": multiple, "ask": 1.0, "multiple": multiple,
+                 "why": "InputValidationFailed: barrier", "tried": []}]
+
+    def test_a_refusal_closes_the_line_in_plain_words(self):
+        txt = cs.format_quotes(self._rows(False), {(60, 25.0): True})
+        self.assertIn("quoted none of the 1 unreachable", txt)
+        self.assertIn("a certainty you", txt)
+        self.assertNotIn("RISKLESS", txt)
+
+    def test_a_quote_above_certainty_is_called_riskless(self):
+        txt = cs.format_quotes(self._rows(True, 1.0300), {(60, 25.0): True})
+        self.assertIn("RISKLESS PROFIT", txt)
+        self.assertIn("1.0300", txt)
+
+    def test_it_demands_one_settled_trade_before_believing_a_quote(self):
+        txt = cs.format_quotes(self._rows(True, 1.05), {(60, 25.0): True})
+        self.assertIn("A quote is not a fill", txt)
+
+    def test_a_certainty_priced_at_certainty_pays_nothing(self):
+        txt = cs.format_quotes(self._rows(True, 1.0), {(60, 25.0): True})
+        self.assertIn("none above 1.0000", txt)
+        self.assertNotIn("RISKLESS PROFIT", txt)
+
+    def test_a_reachable_barrier_is_not_called_riskless(self):
+        txt = cs.format_quotes(self._rows(True, 1.40), {(60, 25.0): False})
+        self.assertIn("reachable, ordinary bet", txt)
+        self.assertNotIn("RISKLESS PROFIT", txt)
+
+    def test_the_barrier_offset_comes_from_spot_and_bps(self):
+        sent = []
+
+        def fake(req, url, timeout=25):
+            sent.append(req)
+            return {"proposal": {"payout": 1.02, "ask_price": 1.0, "longcode": "x"}}
+
+        with mock.patch.object(cs, "api", fake):
+            r = cs.quote_barrier("stpRNG2", 60, 25.0, spot=10000.0, verbose=False)
+        self.assertAlmostEqual(r["offset"], 25.0, places=6)      # 25 bps of 10000
+        self.assertEqual(sent[0]["duration"], 60)
+        self.assertEqual(sent[0]["duration_unit"], "t")
+        self.assertEqual(sent[0]["contract_type"], "NOTOUCH")
+        self.assertAlmostEqual(r["multiple"], 1.02, places=6)
+
+    def test_a_refusal_keeps_the_api_reason(self):
+        def fake(req, url, timeout=25):
+            raise RuntimeError("ContractCreationFailure: barrier is outside the allowed range")
+
+        with mock.patch.object(cs, "api", fake):
+            r = cs.quote_barrier("stpRNG2", 60, 25.0, spot=10000.0, verbose=False)
+        self.assertFalse(r["quoted"])
+        self.assertIn("outside the allowed range", r["why"])
+
+    def test_more_than_one_request_shape_is_tried(self):
+        shapes = []
+
+        def fake(req, url, timeout=25):
+            shapes.append("underlying_symbol" in req)
+            raise RuntimeError("InvalidSymbol: no")
+
+        with mock.patch.object(cs, "api", fake):
+            cs.quote_barrier("stpRNG2", 60, 25.0, spot=1.0, verbose=False)
+        self.assertTrue(any(shapes))
+
+    def test_spot_reads_either_reply_shape(self):
+        for reply, want in (({"tick": {"quote": 7307.4}}, 7307.4),
+                            ({"history": {"prices": [1.0, 2.0, 9.5]}}, 9.5)):
+            with mock.patch.object(cs, "api", lambda req, url, timeout=25, _r=reply: _r):
+                self.assertAlmostEqual(cs.spot_price("stpRNG2"), want, places=6)
