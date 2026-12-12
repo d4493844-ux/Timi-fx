@@ -151,3 +151,34 @@ class Report(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoundingBias(unittest.TestCase):
+    """Deriv rounds a barrier offset to two decimals. Pricing the barrier we asked for against a quote for
+    the barrier it used is a bias, not a rounding detail."""
+
+    def test_the_same_path_set_prices_any_barrier(self):
+        r = gauss_ticks()
+        sd = float(r.std(ddof=1))
+        hi = bp.path_maxima(r, 10, sims=120000, seed=4)
+        batch = bp.one_sided_discrete(r, 10, [1.0, 2.0], sims=120000, seed=4)
+        for k in (1.0, 2.0):
+            self.assertAlmostEqual(bp.touch_at(hi, k, sd), batch[k], places=12)
+
+    def test_a_shifted_barrier_gives_a_different_fair_value(self):
+        r = gauss_ticks()
+        sd = float(r.std(ddof=1))
+        hi = bp.path_maxima(r, 10, sims=200000, seed=4)
+        self.assertGreater(bp.touch_at(hi, 0.95, sd), bp.touch_at(hi, 1.05, sd))
+
+    def test_mispricing_the_rounding_would_manufacture_an_edge(self):
+        """Asked for 1.00 sd, priced at 1.10: using the 1.00 fair value against the 1.10 quote invents
+        points of edge out of nothing."""
+        r = gauss_ticks()
+        sd = float(r.std(ddof=1))
+        hi = bp.path_maxima(r, 10, sims=200000, seed=4)
+        asked, used = bp.touch_at(hi, 1.00, sd), bp.touch_at(hi, 1.10, sd)
+        wrong = bp.cell_edge(asked, 1.0 - used, 200000, "NOTOUCH")["edge"]
+        right = bp.cell_edge(used, 1.0 - used, 200000, "NOTOUCH")["edge"]
+        self.assertAlmostEqual(right, 0.0, places=9)
+        self.assertGreater(abs(wrong), 0.01)

@@ -92,14 +92,23 @@ def discrete_touch(returns: np.ndarray, n: int, k_sds: Sequence[float], sims: in
     return out
 
 
+def path_maxima(returns: np.ndarray, n: int, sims: int = 200000, seed: int = 5) -> np.ndarray:
+    """The running maximum of each simulated path, in log units. One set prices every barrier."""
+    rng = np.random.default_rng(seed)
+    return np.cumsum(rng.choice(returns, size=(sims, n), replace=True), axis=1).max(axis=1)
+
+
+def touch_at(hi: np.ndarray, k_sd: float, sd: float) -> float:
+    """P(touch) at an arbitrary barrier, read off a path set already simulated."""
+    return float(np.mean(hi >= k_sd * sd))
+
+
 def one_sided_discrete(returns: np.ndarray, n: int, k_sds: Sequence[float], sims: int = 200000,
                        seed: int = 5) -> Dict[float, float]:
     """A single upper barrier, which is what Deriv's one-touch actually is."""
-    rng = np.random.default_rng(seed)
     sd = float(returns.std(ddof=1))
-    path = np.cumsum(rng.choice(returns, size=(sims, n), replace=True), axis=1)
-    hi = path.max(axis=1)
-    return {k: float(np.mean(hi >= k * sd)) for k in k_sds}
+    hi = path_maxima(returns, n, sims, seed)
+    return {k: touch_at(hi, k, sd) for k in k_sds}
 
 
 def implied_prob(ask: float, payout: float = 1.0) -> float:
@@ -133,15 +142,17 @@ def format_scan(symbol: str, rows: List[Dict], sd_bps: float, cells: int, alpha:
          f"family error.", "",
          f"quoted side: {rows[0].get('side', 'NOTOUCH') if rows else 'NOTOUCH'}. "
          f"Columns are touch probabilities; the ask and the edge are on the quoted side.", "",
-         "ticks  barrier   continuous   discrete   Deriv ask   edge(pts)      z"]
+         "ticks  barrier   continuous   discrete   Deriv ask   edge(pts)      z",
+         "(barrier is what Deriv actually priced, after its two-decimal rounding)"]
     quoted = [r for r in rows if r.get("ask") is not None]
     for r in rows:
         if r.get("ask") is None:
-            L.append(f"{r['n']:>5}  {r['k']:>6.1f}   {r['cont']:>10.4f}   {r['disc']:>8.4f}   "
-                     f"{'refused':>9}   {'-':>9}   {'-':>6}   {r.get('why', '')[:40]}")
+            L.append(f"{r['n']:>5}  {r.get('k_used', r['k']):>6.2f}   {r['cont']:>10.4f}   "
+                     f"{r['disc']:>8.4f}   {'refused':>9}   {'-':>9}   {'-':>6}   "
+                     f"{r.get('why', '')[:44]}")
             continue
-        L.append(f"{r['n']:>5}  {r['k']:>6.1f}   {r['cont']:>10.4f}   {r['disc']:>8.4f}   "
-                 f"{r['ask']:>9.4f}   {r['edge'] * 100:>+9.2f}   {r['z']:>+6.2f}")
+        L.append(f"{r['n']:>5}  {r.get('k_used', r['k']):>6.2f}   {r['cont']:>10.4f}   "
+                 f"{r['disc']:>8.4f}   {r['ask']:>9.4f}   {r['edge'] * 100:>+9.2f}   {r['z']:>+6.2f}")
     L.append("")
     if not quoted:
         L += ["Deriv quoted nothing in this grid, so its pricing was not tested.",
@@ -182,7 +193,7 @@ def main(argv=None) -> None:
     ap.add_argument("--sims", type=int, default=200000)
     ap.add_argument("--side", default="NOTOUCH", help="NOTOUCH is the side the claim says is underpriced")
     ap.add_argument("--no-quotes", action="store_true", help="fair values only, no API calls")
-    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--verbose", action="store_true", help="print every gateway attempt")
     a = ap.parse_args(argv)
     from analysis_checker import contract_scan as cs, tick_scalp as ts, trials
 
@@ -195,20 +206,31 @@ def main(argv=None) -> None:
     print(f"{len(r)} ticks, one tick's sd = {sd_bps:.4f} bps. Simulating {a.sims} paths per duration ...",
           flush=True)
 
-    spot = None if a.no_quotes else cs.spot_price(a.symbol, verbose=not a.quiet)
-    rows = []
+    spot = None if a.no_quotes else cs.spot_price(a.symbol, verbose=a.verbose)
+    sd = float(r.std(ddof=1))
+    rows, seen = [], set()
     for n in ns:
-        disc = one_sided_discrete(r, n, ks, a.sims)
+        hi = path_maxima(r, n, a.sims)
         for k in ks:
             row = {"n": n, "k": k, "cont": continuous_touch(n, k), "bgk": bgk_touch(n, k),
-                   "disc": disc[k], "ask": None}
+                   "disc": touch_at(hi, k, sd), "ask": None}
             if not a.no_quotes:
-                q = cs.quote_barrier(a.symbol, n, k * sd_bps, spot, a.side, verbose=not a.quiet)
+                q = cs.quote_barrier(a.symbol, n, k * sd_bps, spot, a.side, verbose=a.verbose)
+                # Deriv rounds the barrier to two decimals, so fair value is recomputed at the barrier it
+                # actually priced, not at the one asked for.
+                k_used = q["barrier_bps_used"] / sd_bps if sd_bps else k
+                row["k_used"] = k_used
+                row["disc"] = touch_at(hi, k_used, sd)
+                row["cont"], row["bgk"] = continuous_touch(n, k_used), bgk_touch(n, k_used)
                 if q["quoted"]:
                     row.update(cell_edge(row["disc"], implied_prob(q["ask"], q.get("payout", 1.0)),
                                          a.sims, a.side))
                 else:
                     row["why"] = q.get("why", "")
+                    short = row["why"][:60]
+                    if short not in seen:
+                        seen.add(short)
+                        print(f"  refused ({n}t, {k} sd): {short}", flush=True)
             rows.append(row)
     trials.record(f"touch pricing {a.symbol}", len(rows))
     print()

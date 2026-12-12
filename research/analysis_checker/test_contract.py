@@ -440,3 +440,30 @@ class EveryDurationRefused(unittest.TestCase):
         dead_calls = [u for u in calls if "binaryws" in u or "ws.derivws" in u]
         self.assertLessEqual(len(dead_calls), 2, f"re-dialled dead gateways {len(dead_calls)} times")
         cs._DEAD.clear()
+
+
+class BarrierRounding(unittest.TestCase):
+    def test_the_offset_is_sent_with_two_decimals(self):
+        sent = []
+
+        def fake(req, url, timeout=25):
+            sent.append(req["barrier"])
+            return {"proposal": {"payout": 1.0, "ask_price": 0.5}}
+
+        with mock.patch.object(cs, "api", fake):
+            cs.quote_barrier("R_100", 5, 2.527, spot=1234.56, verbose=False)
+        self.assertRegex(sent[0], r"^\+\d+\.\d{2}$")
+
+    def test_the_realised_barrier_is_reported_back(self):
+        with mock.patch.object(cs, "api", lambda req, url, timeout=25:
+                               {"proposal": {"payout": 1.0, "ask_price": 0.5}}):
+            r = cs.quote_barrier("R_100", 5, 2.527, spot=1234.56, verbose=False)
+        self.assertAlmostEqual(r["offset"], round(r["offset_wanted"], 2), places=9)
+        self.assertAlmostEqual(r["barrier_bps_used"], r["offset"] / 1234.56 * 1e4, places=9)
+        self.assertNotAlmostEqual(r["barrier_bps_used"], r["barrier_bps"], places=6)
+
+    def test_an_offset_rounding_to_zero_is_bumped_to_the_smallest_tick(self):
+        with mock.patch.object(cs, "api", lambda req, url, timeout=25:
+                               {"proposal": {"payout": 1.0, "ask_price": 0.5}}):
+            r = cs.quote_barrier("R_100", 5, 0.0001, spot=1.0, verbose=False)
+        self.assertAlmostEqual(r["offset"], 0.01, places=9)

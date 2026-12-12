@@ -407,13 +407,19 @@ def spot_price(symbol: str, verbose: bool = False) -> float:
 
 
 def quote_barrier(symbol: str, ticks: int, barrier_bps: float, spot: float, side: str = "NOTOUCH",
-                  verbose: bool = True, unit: str = "t") -> Dict:
+                  verbose: bool = True, unit: str = "t", decimals: int = 2) -> Dict:
     """Ask Deriv to price one barrier contract. Returns what it said, including a refusal.
 
     A refusal is a real answer here, not a failure: if Deriv will not quote an unreachable barrier then the
     arithmetic, however certain, cannot be turned into a position, and the line closes."""
-    offset = spot * barrier_bps / 1e4
-    bar = f"{'+' if side in ('NOTOUCH', 'ONETOUCH') else ''}{offset:.{max(0, 6)}f}"
+    # Deriv takes at most two decimals on a barrier offset. Rounding moves the barrier, so the realised
+    # offset is returned and fair value must be recomputed at it: pricing the requested barrier against a
+    # quote for a different one is a bias, not a rounding detail.
+    want = spot * barrier_bps / 1e4
+    offset = round(want, decimals)
+    if offset <= 0:
+        offset = 10.0 ** (-decimals)
+    bar = f"{'+' if side in ('NOTOUCH', 'ONETOUCH') else ''}{offset:.{decimals}f}"
     base = {"proposal": 1, "amount": 1, "basis": "stake", "contract_type": side,
             "currency": "USD", "duration": int(ticks), "duration_unit": unit, "barrier": bar}
     variants = [dict(base, underlying_symbol=symbol),
@@ -421,7 +427,8 @@ def quote_barrier(symbol: str, ticks: int, barrier_bps: float, spot: float, side
                 dict(base, symbol=symbol, product_type="basic")]
     msg, tried = try_api(variants, verbose=verbose)
     out = {"symbol": symbol, "ticks": ticks, "barrier_bps": barrier_bps, "side": side,
-           "offset": offset, "spot": spot, "tried": tried}
+           "offset": offset, "offset_wanted": want, "spot": spot, "tried": tried,
+           "barrier_bps_used": offset / spot * 1e4 if spot else barrier_bps}
     if msg is None:
         out.update({"quoted": False, "why": best_error(tried)})
         return out
