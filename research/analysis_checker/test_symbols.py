@@ -177,3 +177,54 @@ class FetchShapes(unittest.TestCase):
         with mock.patch.object(cs, "api", fake):
             rows = sy.fetch(verbose=False)
         self.assertEqual(rows[0]["underlying_symbol"], "DSI10")
+
+
+class Gateways(unittest.TestCase):
+    """One gateway answering is not the account's universe."""
+
+    def _per_host(self):
+        return {"api.derivws.com": [{"symbol": "R_100", "display_name": "Volatility 100 Index",
+                                     "submarket_display_name": "Continuous Indices"}],
+                "ws.derivws.com": [{"symbol": "R_100", "display_name": "Volatility 100 Index",
+                                    "submarket_display_name": "Continuous Indices"},
+                                   {"symbol": "DSI20", "display_name": "Drift Switch Index 20",
+                                    "submarket_display_name": "Drift Switch Indices"}],
+                "ws.binaryws.com": RuntimeError("ServiceUnavailable: nope")}
+
+    def test_a_symbol_on_only_one_gateway_is_still_found(self):
+        txt = sy.compare_gateways(self._per_host(), "drift|dsi")
+        self.assertIn("DSI20", txt)
+        self.assertIn("matched 1 symbol", txt)
+
+    def test_absence_everywhere_is_stated_as_the_real_universe(self):
+        txt = sy.compare_gateways(self._per_host(), "boom")
+        self.assertIn("matched NOTHING on any gateway", txt)
+        self.assertIn("real universe, not an endpoint quirk", txt)
+
+    def test_a_failed_gateway_is_reported_not_hidden(self):
+        txt = sy.compare_gateways(self._per_host())
+        self.assertIn("ws.binaryws.com: failed", txt)
+        self.assertIn("ServiceUnavailable", txt)
+
+    def test_the_union_counts_each_symbol_once(self):
+        txt = sy.compare_gateways(self._per_host())
+        self.assertIn("union across gateways: 2 distinct symbols", txt)
+
+    def test_submarkets_are_listed_so_a_family_can_be_spotted_by_eye(self):
+        txt = sy.compare_gateways(self._per_host())
+        self.assertIn("Drift Switch Indices (1)", txt)
+
+    def test_fetch_all_keeps_going_after_a_gateway_fails(self):
+        calls = []
+
+        def fake(req, url, timeout=25):
+            calls.append(url)
+            if "binaryws" in url:
+                raise RuntimeError("ServiceUnavailable: nope")
+            return {"active_symbols": [{"symbol": "R_100", "display_name": "Volatility 100 Index"}]}
+
+        with mock.patch.object(cs, "api", fake):
+            got = sy.fetch_all(verbose=False)
+        self.assertEqual(len(got), 3)
+        self.assertIsInstance(got["ws.binaryws.com"], RuntimeError)
+        self.assertIsInstance(got["api.derivws.com"], list)

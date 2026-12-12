@@ -71,6 +71,55 @@ def fetch(url: Optional[str] = None, timeout: int = 25, verbose: bool = True) ->
     return rows
 
 
+def fetch_all(verbose: bool = True) -> Dict[str, object]:
+    """Every gateway separately, so "my account does not have it" can be told apart from "this endpoint
+    does not serve it". The options gateway answers first and may list a narrower universe than the
+    general v3 gateways, which is invisible when the first success short-circuits the search."""
+    from analysis_checker.contract_scan import GATEWAYS
+    out: Dict[str, object] = {}
+    for url in GATEWAYS:
+        host = url.split("//")[-1].split("/")[0]
+        try:
+            out[host] = fetch(url=url, verbose=False)
+        except Exception as e:
+            out[host] = RuntimeError(str(e)[:140])
+        if verbose:
+            got = out[host]
+            print(f"  {host}: " + (f"{len(got)} symbols" if isinstance(got, list) else f"failed, {got}"),
+                  flush=True)
+    return out
+
+
+def compare_gateways(per_host: Dict[str, object], pattern: Optional[str] = None) -> str:
+    """What each gateway serves, and whether a pattern appears anywhere on any of them."""
+    L = ["GATEWAY COMPARISON"]
+    union: Dict[str, str] = {}
+    for host, got in per_host.items():
+        if not isinstance(got, list):
+            L.append(f"  {host}: failed, {got}")
+            continue
+        rows = normalise(got)
+        subs = sorted({r["submarket"] for r in rows if r["submarket"]})
+        for r in rows:
+            union[r["symbol"]] = r["display"]
+        L.append(f"  {host}: {len(rows)} symbols, {len(subs)} submarkets")
+        for sm in subs:
+            n = sum(1 for r in rows if r["submarket"] == sm)
+            L.append(f"      {sm} ({n})")
+    L.append(f"  union across gateways: {len(union)} distinct symbols")
+    if pattern:
+        hits = [(c, d) for c, d in sorted(union.items()) if re.search(pattern, f"{c} {d}", re.I)]
+        L.append("")
+        if hits:
+            L.append(f"'{pattern}' matched {len(hits)} symbol(s) across all gateways:")
+            L += [f"    {c:<16} {d}" for c, d in hits]
+        else:
+            L.append(f"'{pattern}' matched NOTHING on any gateway, across {len(union)} distinct symbols.")
+            L.append("That is the account's real universe, not an endpoint quirk. A family absent here")
+            L.append("cannot be traded or tested, whatever the product pages say.")
+    return "\n".join(L)
+
+
 def normalise(raw: Sequence[Dict]) -> List[Dict]:
     """Keeps only what matters, under stable names, whichever gateway answered."""
     out = []
@@ -158,10 +207,17 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--structured", action="store_true", help="only the families whose drift is untested")
     ap.add_argument("--grep", default=None, help="filter on the code or display name")
+    ap.add_argument("--gateways", action="store_true",
+                    help="ask every gateway separately and compare what each serves")
     ap.add_argument("--market", default=None, help="filter on the market, e.g. derived or forex")
     ap.add_argument("--save", action="store_true")
     ap.add_argument("--url", default=None)
     a = ap.parse_args(argv)
+    if a.gateways:
+        print("Asking each gateway in turn ...", flush=True)
+        print()
+        print(compare_gateways(fetch_all(verbose=True), a.grep))
+        return
     rows = normalise(fetch(a.url))
     if a.market:
         rows = [r for r in rows if a.market.lower() in f"{r['market']} {r['submarket']}".lower()]
