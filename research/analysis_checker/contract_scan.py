@@ -305,6 +305,16 @@ def api(request: Dict, url: Optional[str] = None, timeout: int = 25) -> Dict:
 
 _DEAD: set = set()          # gateways that refused the connection in this run
 
+# Deriv answers two different kinds of "no". InputValidationFailed means it did not understand the request
+# shape, so another shape is worth trying. Anything else - a barrier it dislikes, a duration it does not
+# offer - means the shape WAS understood and the objection is to the contents, so trying further shapes
+# only produces noise and buries the one error that carried the information.
+SHAPE_REJECTED = ("InputValidationFailed", "Input validation failed")
+
+
+def shape_understood(msg: str) -> bool:
+    return not any(k in msg for k in SHAPE_REJECTED) and not any(k in msg for k in TRANSPORT)
+
 
 def try_api(request_variants: List[Dict], urls: Optional[Sequence[str]] = None,
             verbose: bool = True) -> Tuple[Optional[Dict], List[str]]:
@@ -332,6 +342,10 @@ def try_api(request_variants: List[Dict], urls: Optional[Sequence[str]] = None,
                     if verbose:
                         print(f"    ({host} is unreachable; skipping it for the rest of this run)",
                               flush=True)
+                    break
+                if shape_understood(msg):
+                    # this gateway read the request and objected to its contents. No other SHAPE will
+                    # change that, so move to the next gateway, which may serve a different universe.
                     break
                 continue
             tried.append(f"  {label}: replied with keys {sorted(msg)[:6]}")
@@ -510,6 +524,10 @@ def classify(why: str) -> str:
         return "unreachable"
     if "duration" in w:
         return "duration"
+    if "at least" in w and "pip" in w:
+        return "barrier too near"
+    if "decimal" in w:
+        return "barrier decimals"
     if "barrier" in w:
         return "barrier"
     if "contract" in w and "type" in w:

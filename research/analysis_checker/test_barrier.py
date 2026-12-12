@@ -182,3 +182,19 @@ class RoundingBias(unittest.TestCase):
         right = bp.cell_edge(used, 1.0 - used, 200000, "NOTOUCH")["edge"]
         self.assertAlmostEqual(right, 0.0, places=9)
         self.assertGreater(abs(wrong), 0.01)
+
+
+class NothingQuoted(unittest.TestCase):
+    def test_a_format_refusal_is_not_reported_as_an_answer(self):
+        rows = [{"n": 5, "k": 1.0, "k_used": 1.0, "cont": 0.6, "disc": 0.5, "ask": None,
+                 "why": "ContractBuyValidationError: The barrier offset can not have more than 2.0 decimals"}]
+        txt = bp.format_scan("R_100", rows, 2.5, 1)
+        self.assertIn("bug in the", txt)
+        self.assertIn("have not been tested", txt)
+
+    def test_the_minimum_barrier_distance_is_located(self):
+        rows = [{"n": 10, "k": 0.5, "k_used": 0.52, "cont": 0.87, "disc": 0.72, "ask": None,
+                 "why": "ContractBuyValidationError: Barrier must be at least [plural,_1,%d pip,%d pips]"}]
+        txt = bp.format_scan("R_100", rows, 2.5, 1)
+        self.assertIn("0.52 tick sd", txt)
+        self.assertIn("bites hardest exactly where", txt)

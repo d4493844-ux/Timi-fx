@@ -155,8 +155,19 @@ def format_scan(symbol: str, rows: List[Dict], sd_bps: float, cells: int, alpha:
                  f"{r['disc']:>8.4f}   {r['ask']:>9.4f}   {r['edge'] * 100:>+9.2f}   {r['z']:>+6.2f}")
     L.append("")
     if not quoted:
-        L += ["Deriv quoted nothing in this grid, so its pricing was not tested.",
-              "Check which durations and barriers it offers with: contract_scan.py offers"]
+        whys = [r.get("why", "") for r in rows if r.get("ask") is None]
+        near = [r for r in rows if "at least" in r.get("why", "") and "pip" in r.get("why", "")]
+        L += ["Deriv quoted nothing in this grid, so its pricing was not tested."]
+        if any("decimal" in w for w in whys):
+            L += ["Some cells were refused on barrier FORMAT (more than two decimals), which is a bug in the",
+                  "request, not an answer from Deriv. Those cells have not been tested either."]
+        if near:
+            widest = max(r.get("k_used", r["k"]) for r in near)
+            L += [f"At least one cell was refused for being too close to the spot, the widest at "
+                  f"{widest:.2f} tick sd.",
+                  "Deriv enforces a minimum barrier distance, and it bites hardest exactly where the",
+                  "discrete-monitoring gap is largest. Re-run with --sd starting above that."]
+        L += ["Check which durations and barriers it offers with: contract_scan.py offers"]
         return "\n".join(L)
     winners = [r for r in quoted if r["z"] > zbar]
     def on_side(r, p):

@@ -171,8 +171,11 @@ class Diagnostics(unittest.TestCase):
         msg = str(c.exception)
         self.assertIn("InvalidSymbol", msg)                       # the real error survives
         self.assertIn("symbols.py", msg)                          # and the next step is named
-        self.assertGreaterEqual(len(calls), 4)                    # more than one shape was tried
-        self.assertGreater(len({u for u, _ in calls}), 1)         # across more than one gateway
+        # InvalidSymbol is a CONTENT objection: this gateway understood the request, so no further shape
+        # is tried on it. Other gateways still are, because one may carry a symbol another does not.
+        self.assertGreater(len({u for u, _ in calls}), 1)         # fanned out across gateways
+        for url in {u for u, _ in calls}:
+            self.assertEqual(sum(1 for u, _ in calls if u == url), 1, f"retried shapes on {url}")
 
     def test_the_first_shape_that_works_is_used(self):
         def picky(req, url, timeout=25):
@@ -467,3 +470,58 @@ class BarrierRounding(unittest.TestCase):
                                {"proposal": {"payout": 1.0, "ask_price": 0.5}}):
             r = cs.quote_barrier("R_100", 5, 0.0001, spot=1.0, verbose=False)
         self.assertAlmostEqual(r["offset"], 0.01, places=9)
+
+
+class ShapeVersusContent(unittest.TestCase):
+    """Two kinds of no. A validation failure means the shape was not understood; anything else means it
+    was, and the objection is to the contents, so further shapes only make noise."""
+
+    def test_a_content_objection_stops_further_shapes_on_that_gateway(self):
+        tries = []
+
+        def fake(req, url, timeout=25):
+            tries.append(sorted(req))
+            raise RuntimeError("ContractBuyValidationError: barrier has too many decimals")
+
+        cs._DEAD.clear()
+        with mock.patch.object(cs, "api", fake):
+            msg, tried = cs.try_api([{"a": 1}, {"b": 2}, {"c": 3}], urls=["wss://x/y"], verbose=False)
+        self.assertIsNone(msg)
+        self.assertEqual(len(tries), 1, "should not try another shape after a content objection")
+        self.assertIn("decimals", tried[0])
+
+    def test_it_still_moves_on_to_the_next_gateway(self):
+        hosts = []
+
+        def fake(req, url, timeout=25):
+            hosts.append(url)
+            raise RuntimeError("ContractBuyValidationError: barrier too near")
+
+        cs._DEAD.clear()
+        with mock.patch.object(cs, "api", fake):
+            cs.try_api([{"a": 1}, {"b": 2}], urls=["wss://x/1", "wss://y/2"], verbose=False)
+        self.assertEqual(len(hosts), 2, "one shape each, both gateways")
+
+    def test_a_shape_rejection_does_try_the_next_shape(self):
+        tries = []
+
+        def fake(req, url, timeout=25):
+            tries.append(sorted(req))
+            raise RuntimeError("InputValidationFailed: Input validation failed: symbol")
+
+        cs._DEAD.clear()
+        with mock.patch.object(cs, "api", fake):
+            cs.try_api([{"a": 1}, {"b": 2}, {"c": 3}], urls=["wss://x/y"], verbose=False)
+        self.assertEqual(len(tries), 3)
+
+    def test_shape_understood_separates_the_two(self):
+        self.assertFalse(cs.shape_understood("InputValidationFailed: symbol, underlying_symbol"))
+        self.assertFalse(cs.shape_understood("server rejected WebSocket connection: HTTP 520"))
+        self.assertTrue(cs.shape_understood("ContractBuyValidationError: barrier too near"))
+        self.assertTrue(cs.shape_understood("TradingDurationNotAllowed: nope"))
+
+    def test_the_two_barrier_objections_are_classified_apart(self):
+        self.assertEqual(cs.classify("ContractBuyValidationError: The barrier offset can not have more "
+                                     "than 2.0 decimals"), "barrier decimals")
+        self.assertEqual(cs.classify("ContractBuyValidationError: Barrier must be at least "
+                                     "[plural,_1,%d pip,%d pips]"), "barrier too near")
