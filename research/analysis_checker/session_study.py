@@ -200,8 +200,30 @@ def hour_profile(epoch: Sequence[float], close: Sequence[float], tz_offset: int 
         a = np.array(list(per_day.values()))
         se = float(a.std(ddof=1) / np.sqrt(len(a))) if len(a) > 1 else float("nan")
         out[h] = {"n": len(a), "mean_bps": float(a.mean()) * 1e4, "se_bps": se * 1e4,
-                  "t": float(a.mean()) / se if se > 0 else 0.0, "detectable_bps": 1.96 * se * 1e4}
+                  "t": float(a.mean()) / se if se > 0 else 0.0, "detectable_bps": 1.96 * se * 1e4,
+                  "obs": a}
     return {"hours": out, "gran_sec": gap, "tz_offset": tz_offset}
+
+
+def pooled_contrast(prof: Dict, a_hours: Sequence[int], b_hours: Sequence[int]) -> Dict:
+    """Mean return PER HOUR in one block against the other, pooling every observation.
+
+    Summing a block and adding the standard errors in quadrature answers "how many bps does this block
+    earn in total", and its error grows with the square root of the number of hours in it - which made the
+    first version of this contrast about three times less sensitive than the data allows. Pooling the
+    observations instead asks whether an hour drawn from one block differs from an hour drawn from the
+    other, which is the claim a "hat shape" actually makes."""
+    h = prof["hours"]
+    a = np.concatenate([h[x]["obs"] for x in a_hours if x in h]) if any(x in h for x in a_hours) \
+        else np.zeros(0)
+    b = np.concatenate([h[x]["obs"] for x in b_hours if x in h]) if any(x in h for x in b_hours) \
+        else np.zeros(0)
+    if len(a) < 2 or len(b) < 2:
+        return {"ok": False}
+    ma, mb = float(a.mean()) * 1e4, float(b.mean()) * 1e4
+    se = float(np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b))) * 1e4
+    return {"ok": True, "n_a": len(a), "n_b": len(b), "a_bps": ma, "b_bps": mb, "diff_bps": ma - mb,
+            "se_bps": se, "t": (ma - mb) / se if se > 0 else 0.0, "detectable_bps": 1.96 * se}
 
 
 def session_contrast(prof: Dict, a_hours: Sequence[int], b_hours: Sequence[int]) -> Dict:
@@ -234,18 +256,36 @@ def format_profile(prof: Dict, symbol: str, asian=ASIAN_UTC) -> str:
     east = list(range(asian[0], asian[1]))
     rest = [x for x in range(24) if x not in east]
     c = session_contrast(prof, east, rest)
+    p = pooled_contrast(prof, east, rest)
     L.append("")
+    if p.get("ok"):
+        L += ["PER HOUR, pooled (the sensitive test: is an eastern hour different from any other hour?)",
+              f"  eastern {asian[0]:02d}:00-{asian[1]:02d}:00 UTC   {p['a_bps']:+7.3f} bps/hour  "
+              f"({p['n_a']} observations)",
+              f"  the rest of the day    {p['b_bps']:+7.3f} bps/hour  ({p['n_b']} observations)",
+              f"  difference             {p['diff_bps']:+7.3f} bps/hour  (t {p['t']:+5.2f}); resolves a gap "
+              f"above {p['detectable_bps']:.2f} bps/hour", ""]
     if c["ok"]:
-        L += [f"eastern hours {asian[0]:02d}:00-{asian[1]:02d}:00 UTC  {c['a_bps']:+7.3f} bps",
-              f"the rest of the day                {c['b_bps']:+7.3f} bps",
-              f"difference                         {c['diff_bps']:+7.3f} bps  (t {c['t']:+5.2f}); "
-              f"this sample resolves a gap above {c['detectable_bps']:.2f} bps"]
-        if abs(c["t"]) < 2:
-            L += ["No hat shape at this resolution. Either it is not there or the sample is too small; the",
-                  "floor above says which."]
+        L += ["BLOCK TOTAL (what the block earns in bps a day; its error grows with the hours in it)",
+              f"  eastern hours  {c['a_bps']:+7.3f} bps",
+              f"  the rest       {c['b_bps']:+7.3f} bps",
+              f"  difference     {c['diff_bps']:+7.3f} bps  (t {c['t']:+5.2f}); "
+              f"resolves a gap above {c['detectable_bps']:.2f} bps"]
+        if abs(p.get("t", 0.0)) < 2:
+            L += ["", "No hat shape. The pooled test is the one to read: it says an eastern hour is no "
+                  "different",
+                  f"from any other hour, to within {p.get('detectable_bps', float('nan')):.2f} bps. The "
+                  "thesis claims a STEADY rise",
+                  "through those hours, so check the table: a real one shows neighbouring hours agreeing."]
         else:
-            L += ["A hat shape is present. Check that the eastern hours agree with each other in the table",
-                  "above rather than one hour carrying the whole block, and re-run on a different stretch."]
+            L += ["", "A hat shape is present on the pooled test. Check the eastern hours agree with each "
+                  "other in",
+                  "the table rather than one hour carrying the block, then re-run on a different stretch."]
+    east_signs = [np.sign(h[x]["mean_bps"]) for x in east if x in h]
+    if east_signs:
+        agree = max(east_signs.count(1), east_signs.count(-1))
+        L += ["", f"of the {len(east_signs)} eastern hours, {agree} point the same way; a steady rise needs "
+                  f"nearly all of them."]
     hits = sum(1 for v in h.values() if abs(v["t"]) > 1.96)
     L += ["", f"{hits} of {len(h)} hours individually clear t = 1.96; about {len(h) * 0.05:.1f} would by "
               f"chance alone.",

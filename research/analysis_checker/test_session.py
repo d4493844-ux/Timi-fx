@@ -209,3 +209,46 @@ class HourProfile(unittest.TestCase):
         txt = ss.format_profile(ss.hour_profile(*intraday(300, seed=27)), "XAUUSD")
         self.assertIn("would by chance alone", txt)
         self.assertIn("run of neighbouring hours", txt)
+
+
+class PooledContrast(unittest.TestCase):
+    """Summing a block adds its standard errors in quadrature, so the floor grows with the number of
+    hours in it. Pooling the observations tests the same claim about three times more sensitively."""
+
+    def test_pooling_is_sharper_than_summing(self):
+        prof = ss.hour_profile(*intraday(300, seed=30))
+        east, rest = list(range(1, 8)), [h for h in range(24) if not 1 <= h < 8]
+        summed = ss.session_contrast(prof, east, rest)
+        pooled = ss.pooled_contrast(prof, east, rest)
+        import math
+        self.assertLess(pooled["detectable_bps"], summed["detectable_bps"] / math.sqrt(len(east)) / 1.3)
+
+    def test_it_recovers_a_planted_per_hour_gap(self):
+        prof = ss.hour_profile(*intraday(400, seed=31, east_bps=30.0))
+        p = ss.pooled_contrast(prof, range(1, 8), [h for h in range(24) if not 1 <= h < 8])
+        self.assertGreater(p["t"], 4.0)
+        self.assertGreater(p["diff_bps"], 0)
+
+    def test_it_stays_quiet_on_noise(self):
+        hits = 0
+        for seed in range(10):
+            prof = ss.hour_profile(*intraday(300, seed=300 + seed))
+            p = ss.pooled_contrast(prof, range(1, 8), [h for h in range(24) if not 1 <= h < 8])
+            hits += abs(p["t"]) > 1.96
+        self.assertLessEqual(hits, 2, f"{hits}/10 false positives")
+
+    def test_both_tests_are_shown_whichever_way_it_lands(self):
+        """Seed 32 lands marginally on the hat side, so this asserts the structure rather than a verdict."""
+        for seed in (32, 35, 36):
+            txt = ss.format_profile(ss.hour_profile(*intraday(300, seed=seed)), "XAUUSD")
+            self.assertIn("PER HOUR, pooled", txt)
+            self.assertIn("BLOCK TOTAL", txt)
+            self.assertIn("pooled test", txt.lower())
+
+    def test_it_counts_how_many_eastern_hours_agree(self):
+        txt = ss.format_profile(ss.hour_profile(*intraday(400, seed=33, east_bps=40.0)), "XAUUSD")
+        self.assertIn("point the same way", txt)
+
+    def test_an_empty_block_is_refused(self):
+        prof = ss.hour_profile(*intraday(300, seed=34))
+        self.assertFalse(ss.pooled_contrast(prof, [], [1, 2]).get("ok", False))
