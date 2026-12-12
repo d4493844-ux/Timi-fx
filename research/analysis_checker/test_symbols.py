@@ -84,7 +84,7 @@ class Report(unittest.TestCase):
         row = {"symbol": "X", "display": "Skew Step Index 90", "market": "Derived", "submarket": ""}
         self.assertIsNotNone(sy.tag(row))
         self.assertFalse(sy.is_closed(row))
-        plain = {"symbol": "Y", "display": "Step Index", "market": "Derived", "submarket": ""}
+        plain = {"symbol": "stpRNG", "display": "Step Index", "market": "Derived", "submarket": ""}
         self.assertIsNone(sy.tag(plain))
         self.assertTrue(sy.is_closed(plain))
 
@@ -228,3 +228,33 @@ class Gateways(unittest.TestCase):
         self.assertEqual(len(got), 3)
         self.assertIsInstance(got["ws.binaryws.com"], RuntimeError)
         self.assertIsInstance(got["api.derivws.com"], list)
+
+
+class ClosedByCode(unittest.TestCase):
+    """A family is closed only if its own code was measured, never because a sibling's name resembles it."""
+
+    def _row(self, code, display):
+        return {"symbol": code, "display": display, "market": "", "submarket": ""}
+
+    def test_the_measured_step_index_is_closed(self):
+        self.assertTrue(sy.is_closed(self._row("stpRNG", "Step Index")))
+
+    def test_its_untested_siblings_are_not(self):
+        for code, name in (("STPMUL", "Multi Step Index"), ("SKEWSTP1", "Skew Step Index 1"),
+                           ("STPRNG2", "Step Index 200")):
+            self.assertFalse(sy.is_closed(self._row(code, name)), name)
+
+    def test_the_measured_volatility_and_spike_families_stay_closed(self):
+        for code in ("R_100", "R_10", "1HZ250V", "BOOM500", "BOOM300N", "CRASH1000", "JD75"):
+            self.assertTrue(sy.is_closed(self._row(code, "whatever")), code)
+
+    def test_range_break_is_open(self):
+        self.assertFalse(sy.is_closed(self._row("RB100", "Range Break 100")))
+
+    def test_a_tag_always_wins_over_closure(self):
+        r = self._row("R_100", "Skew Step Volatility 100 Index")
+        self.assertIsNotNone(sy.tag(r))
+        self.assertFalse(sy.is_closed(r))
+
+    def test_a_forex_pair_is_not_closed_by_accident(self):
+        self.assertFalse(sy.is_closed(self._row("frxXAUUSD", "Gold/USD")))

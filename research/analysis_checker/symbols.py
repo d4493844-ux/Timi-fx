@@ -40,9 +40,11 @@ STRUCTURED = {
     "hybrid": "Hybrid: real-market behaviour mixed in",
     "volatility switch": "Volatility Switch: the volatility level itself changes",
 }
-# Families already measured at zero gross drift across 85,547 trades.
-CLOSED = ("volatility 10", "volatility 25", "volatility 50", "volatility 75", "volatility 100",
-          "volatility 150", "volatility 250", "jump ", "boom ", "crash ", "step index")
+# Families already measured at zero gross drift across 85,547 trades, matched on the SYMBOL CODE and
+# anchored. Display-name matching was wrong a third time here: "step index" sits inside "Multi Step Index",
+# so a family that has never been tested was being reported as closed. Closing an untested family is the
+# expensive direction for that mistake, because it is the ones left open that are worth the work.
+CLOSED_CODES = (r"R_\d+", r"1HZ\d+V", r"BOOM\d+N?", r"CRASH\d+N?", r"JD\d+", r"stpRNG")
 
 
 def fetch(url: Optional[str] = None, timeout: int = 25, verbose: bool = True) -> List[Dict]:
@@ -153,10 +155,14 @@ def tag(row: Dict) -> Optional[str]:
 
 
 def is_closed(row: Dict) -> bool:
-    """Drift already measured at zero. Never true for a symbol an untested family claims."""
+    """Drift already measured at zero, decided by the exact symbol code.
+
+    Only the codes actually put through fit_scan and predictability are closed. A sibling in the same
+    submarket with a different code (Multi Step beside Step Index) has been measured by nobody."""
     if tag(row):
         return False
-    return _words(row["display"].lower(), CLOSED) is not None
+    code = (row.get("symbol") or "").strip()
+    return any(re.fullmatch(p, code, re.I) for p in CLOSED_CODES)
 
 
 def save_csv(rows: Sequence[Dict], path: Optional[str] = None) -> str:
