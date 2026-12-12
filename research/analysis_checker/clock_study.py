@@ -65,8 +65,18 @@ JP_HOLIDAYS = {
 JP_YEARS = (2025, 2027)
 
 
+def _is_bank_holiday(d) -> bool:
+    """Japanese BANK holidays, which is what settlement follows. The Banking Act closes banks on
+    31 December to 3 January as well as on the public holidays, so a settlement nominally due in that
+    window moves back to 30 December or earlier. Missing this put the January and December settlement
+    days one to four days out."""
+    if (d.month == 12 and d.day == 31) or (d.month == 1 and d.day <= 3):
+        return True
+    return d.isoformat() in JP_HOLIDAYS
+
+
 def _is_workday(d) -> bool:
-    return d.weekday() < 5 and d.isoformat() not in JP_HOLIDAYS
+    return d.weekday() < 5 and not _is_bank_holiday(d)
 
 
 def gotobi_days(year: int, month: int) -> set:
@@ -80,7 +90,7 @@ def gotobi_days(year: int, month: int) -> set:
     out = set()
     for nominal in (5, 10, 15, 20, 25, last):
         d = datetime(year, month, min(nominal, last)).date()
-        for _ in range(10):
+        for _ in range(12):          # New Year can need a run of 5 or more days
             if _is_workday(d):
                 out.add(d)
                 break

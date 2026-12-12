@@ -276,3 +276,39 @@ class Split(unittest.TestCase):
         for name, hh in (("gold_am", 10), ("gold_pm", 15)):
             u = cl.datetime.fromtimestamp(cl.fix_epoch(cl.datetime(2026, 1, 15), name), tz.utc)
             self.assertEqual(u.hour, hh)
+
+
+class BankHolidays(unittest.TestCase):
+    """Settlement follows BANK holidays, not just public ones. The Banking Act closes Japanese banks
+    31 December to 3 January, which moves the January and December settlement days."""
+
+    def test_the_new_year_bank_closure_is_not_a_working_day(self):
+        from datetime import date
+        for d in (date(2025, 12, 31), date(2026, 1, 1), date(2026, 1, 2)):
+            self.assertFalse(cl._is_workday(d), d)
+
+    def test_december_month_end_moves_off_the_thirty_first(self):
+        g = cl.gotobi_days(2026, 12)
+        self.assertNotIn(cl.datetime(2026, 12, 31).date(), g)
+        self.assertIn(cl.datetime(2026, 12, 30).date(), g)
+
+    def test_the_january_fifth_settlement_can_fall_into_december(self):
+        g = cl.gotobi_days(2025, 1)
+        self.assertNotIn(cl.datetime(2025, 1, 3).date(), g)
+        self.assertTrue(any(d.year == 2024 for d in g), sorted(d.isoformat() for d in g))
+
+    def test_it_still_finds_six_settlement_days(self):
+        for y in (2025, 2026, 2027):
+            for m in (1, 6, 12):
+                self.assertEqual(len(cl.gotobi_days(y, m)), 6, f"{y}-{m}")
+
+    def test_it_agrees_with_the_long_feed_calendar(self):
+        """Two implementations of the same convention must not drift apart."""
+        try:
+            from analysis_checker import long_feed as lf
+        except Exception:
+            self.skipTest("long_feed not installed")
+        cal = lf.JapanCalendar()
+        for y in (2025, 2026, 2027):
+            for m in range(1, 13):
+                self.assertEqual(cl.gotobi_days(y, m), cal.gotobi_days(y, m), f"{y}-{m:02d}")
