@@ -45,26 +45,30 @@ CLOSED = ("volatility 10", "volatility 25", "volatility 50", "volatility 75", "v
           "volatility 150", "volatility 250", "jump ", "boom ", "crash ", "step index")
 
 
-def fetch(url: Optional[str] = None, timeout: int = 25) -> List[Dict]:
-    """The active_symbols call. Public, no authentication."""
-    try:
-        import websockets
-    except ImportError:
-        raise SystemExit("pip install --user websockets")
-    url = url or os.environ.get("TIMI_DERIV_URL") or DEFAULT_URL
+def fetch(url: Optional[str] = None, timeout: int = 25, verbose: bool = True) -> List[Dict]:
+    """The active_symbols call, tried in every shape across every gateway.
 
-    async def go() -> List[Dict]:
-        async with websockets.connect(url, open_timeout=timeout, close_timeout=5) as ws:
-            await ws.send(json.dumps({"active_symbols": "brief", "product_type": "basic"}))
-            for _ in range(12):
-                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
-                if msg.get("error"):
-                    raise RuntimeError(msg["error"].get("message", "refused"))
-                if msg.get("active_symbols") is not None:
-                    return msg["active_symbols"]
-        raise RuntimeError("no symbol list came back")
-
-    return asyncio.run(go())
+    `product_type` is rejected outright by the newer options gateway, and the old code sent it
+    unconditionally, so a field Deriv does not want looked exactly like "no symbols exist"."""
+    from analysis_checker.contract_scan import GATEWAYS, try_api
+    urls = [url] if url else ([os.environ["TIMI_DERIV_URL"]] if os.environ.get("TIMI_DERIV_URL") else GATEWAYS)
+    variants = [{"active_symbols": "brief"},
+                {"active_symbols": "brief", "product_type": "basic"},
+                {"active_symbols": "full"},
+                {"active_symbols": "full", "product_type": "basic"}]
+    msg, tried = try_api(variants, urls, verbose)
+    if msg is None:
+        raise RuntimeError("no gateway returned a symbol list. What each one said:\n" + "\n".join(tried))
+    rows = msg.get("active_symbols")
+    if rows is None:
+        for key in ("symbols", "underlyings", "data"):
+            if isinstance(msg.get(key), list):
+                rows = msg[key]
+                break
+    if rows is None:
+        raise RuntimeError("a gateway replied but carried no symbol list, so the response shape changed "
+                           f"rather than the request being wrong. Keys: {sorted(msg)}\n" + "\n".join(tried))
+    return rows
 
 
 def normalise(raw: Sequence[Dict]) -> List[Dict]:

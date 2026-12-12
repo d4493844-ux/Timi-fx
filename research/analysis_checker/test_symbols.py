@@ -2,12 +2,13 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ["TIMI_TRIAL_LOG"] = "off"    # tests must not write to the real trial ledger
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from analysis_checker import symbols as sy  # noqa: E402
+from analysis_checker import contract_scan as cs, symbols as sy  # noqa: E402
 
 # Two gateway shapes: the newer one uses underlying_symbol and plain market keys, the legacy one
 # uses symbol and the *_display_name keys. Both must normalise to the same thing.
@@ -118,3 +119,61 @@ class Report(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FetchShapes(unittest.TestCase):
+    """The old fetch sent product_type unconditionally; the options gateway rejects that field outright,
+    so a field Deriv did not want was indistinguishable from an empty account."""
+
+    def test_falls_through_to_a_shape_the_gateway_accepts(self):
+        seen = []
+
+        def fake(req, url, timeout=25):
+            seen.append(dict(req))
+            if "product_type" in req:
+                raise RuntimeError("InputValidationFailed: Input validation failed: product_type")
+            return {"active_symbols": [{"symbol": "DSI20", "display_name": "Drift Switch 20"}]}
+
+        with mock.patch.object(cs, "api", fake):
+            rows = sy.fetch(verbose=False)
+        self.assertEqual(rows[0]["symbol"], "DSI20")
+        self.assertTrue(any("product_type" not in r for r in seen))
+
+    def test_the_real_errors_survive_when_every_shape_fails(self):
+        def fake(req, url, timeout=25):
+            raise RuntimeError("InputValidationFailed: Input validation failed: product_type")
+
+        with mock.patch.object(cs, "api", fake):
+            with self.assertRaises(RuntimeError) as e:
+                sy.fetch(verbose=False)
+        self.assertIn("product_type", str(e.exception))
+        self.assertIn("What each one said", str(e.exception))
+
+    def test_more_than_one_gateway_is_attempted(self):
+        hosts = []
+
+        def fake(req, url, timeout=25):
+            hosts.append(url)
+            raise RuntimeError("ServiceUnavailable: nope")
+
+        with mock.patch.object(cs, "api", fake):
+            with self.assertRaises(RuntimeError):
+                sy.fetch(verbose=False)
+        self.assertGreater(len({u.split("//")[-1].split("/")[0] for u in hosts}), 1)
+
+    def test_a_listless_reply_is_called_a_shape_change(self):
+        def fake(req, url, timeout=25):
+            return {"msg_type": "active_symbols", "echo_req": {}}
+
+        with mock.patch.object(cs, "api", fake):
+            with self.assertRaises(RuntimeError) as e:
+                sy.fetch(verbose=False)
+        self.assertIn("response shape changed", str(e.exception))
+
+    def test_an_alternative_list_key_is_accepted(self):
+        def fake(req, url, timeout=25):
+            return {"symbols": [{"underlying_symbol": "DSI10", "name": "Drift Switch 10"}]}
+
+        with mock.patch.object(cs, "api", fake):
+            rows = sy.fetch(verbose=False)
+        self.assertEqual(rows[0]["underlying_symbol"], "DSI10")

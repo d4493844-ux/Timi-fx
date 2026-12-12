@@ -86,12 +86,13 @@ def window_return(epochs: np.ndarray, closes: np.ndarray, t0: float, t1: float,
     return float((closes[j] / closes[i] - 1.0) * 1e4)
 
 
-def collect(epochs: np.ndarray, closes: np.ndarray, fix: str, pre_min: int, post_min: int) -> Dict:
+def collect(epochs: np.ndarray, closes: np.ndarray, fix: str, pre_min: int, post_min: int,
+            max_gap: float = 900.0) -> Dict:
     """Pre-fix and post-fix returns for every day in the data."""
     rows = []
     for t in fix_epochs(epochs, fix):
-        pre = window_return(epochs, closes, t - pre_min * 60, t)
-        post = window_return(epochs, closes, t, t + post_min * 60)
+        pre = window_return(epochs, closes, t - pre_min * 60, t, max_gap)
+        post = window_return(epochs, closes, t, t + post_min * 60, max_gap)
         if pre is None or post is None:
             continue
         rows.append({"fix_epoch": t, "pre_bps": pre, "post_bps": post,
@@ -133,7 +134,8 @@ def stats(vals: Sequence[float]) -> Dict:
 
 
 def study(epochs: Sequence[float], closes: Sequence[float], fix: str, pre_min: int = 120,
-          post_min: int = 120, spread_bps: float = 1.0, seed: int = 71) -> Dict:
+          post_min: int = 120, spread_bps: float = 1.0, seed: int = 71,
+          max_gap: Optional[float] = None, target_bps: float = 4.1) -> Dict:
     """The trade the paper describes: long USD into the fix, short USD out of it.
 
     `strategy_bps` is pre + post with the post leg sign-flipped, which is the reversal trade. Two round trips
@@ -141,7 +143,9 @@ def study(epochs: Sequence[float], closes: Sequence[float], fix: str, pre_min: i
     e, c = np.asarray(epochs, float), np.asarray(closes, float)
     order = np.argsort(e)
     e, c = e[order], c[order]
-    got = collect(e, c, fix, pre_min, post_min)
+    gran = float(np.median(np.diff(e))) if len(e) > 2 else 300.0
+    max_gap = max_gap if max_gap is not None else max(900.0, 1.5 * gran)
+    got = collect(e, c, fix, pre_min, post_min, max_gap)
     rows = got["rows"]
     if len(rows) < 30:
         raise ValueError(f"only {len(rows)} usable fix days; fetch more history")
@@ -166,7 +170,10 @@ def study(epochs: Sequence[float], closes: Sequence[float], fix: str, pre_min: i
             "null": nullst, "by_year": by_year,
             "vs_null_t": ((full["mean"] - nullst["mean"]) /
                           np.sqrt(full["se"] ** 2 + nullst["se"] ** 2)) if nullst["n"] > 1 else float("nan"),
-            "detectable_bps": 1.96 * full["se"],
+            "detectable_bps": 1.96 * full["se"], "target_bps": target_bps, "gran_sec": gran,
+            "max_gap": max_gap,
+            "need_days": int(np.ceil(len(rows) * (1.96 * full["se"] / target_bps) ** 2))
+            if full["se"] > 0 else 0,
             "span_days": (e[-1] - e[0]) / 86400.0}
 
 
@@ -184,6 +191,11 @@ def format_study(r: Dict, symbol: str) -> str:
          f"NET               {r['net_bps']:+7.3f} bps per day"
          + ("   POSITIVE" if r["net_bps"] - 1.96 * s["se"] > 0 else ""),
          f"this sample can only detect an effect above {r['detectable_bps']:.3f} bps", ""]
+    if r["detectable_bps"] > r["target_bps"]:
+        L += [f"NOT TESTED. The published effect is {r['target_bps']:.1f} bps and this sample cannot resolve",
+              f"anything below {r['detectable_bps']:.2f} bps, so a null here is an absence of evidence rather",
+              f"than evidence of absence. About {r['need_days']} fix days would settle it; there are "
+              f"{r['days']}.", ""]
     L += ["year      days   gross      net     t", ]
     for y, v in r["by_year"].items():
         L.append(f"{y}    {v['n']:>6}  {v['mean']:+7.3f}  {v['net']:+7.3f}  {v['t']:+5.2f}")
@@ -199,6 +211,9 @@ def format_study(r: Dict, symbol: str) -> str:
             reasons.append("the spread eats the gross move")
         if not (r["vs_null_t"] > 2):
             reasons.append("it does not beat windows at other times of day")
+        if r["detectable_bps"] > r["target_bps"]:
+            return "\n".join(L + ["No verdict: see NOT TESTED above. Re-run with more history before reading",
+                                  "anything into the numbers."])
         L += ["", "Does not clear: " + " and ".join(reasons) + ".",
               "That matches the paper's own conclusion, which is that a trader crossing the bid-ask loses on",
               "AUD and roughly breaks even on GBP, and only a liquidity provider earns."]
@@ -218,6 +233,8 @@ def main(argv=None) -> None:
     ap.add_argument("--gran", type=int, default=300, help="candle size in seconds; the paper uses 5 minutes")
     ap.add_argument("--pages", type=int, default=12)
     ap.add_argument("--spread-bps", type=float, default=1.0, help="one-way, from Deriv's specification table")
+    ap.add_argument("--target-bps", type=float, default=4.1,
+                    help="the published gross effect, used to judge whether the sample could see it")
     a = ap.parse_args(argv)
     from analysis_checker import trials, walk_forward as wf
     for sym in [s.strip() for s in a.symbols.split(",") if s.strip()]:
@@ -228,7 +245,8 @@ def main(argv=None) -> None:
             print(f"  skipped: {str(e)[:110]}\n")
             continue
         try:
-            r = study(d["epoch"], d["close"], a.fix, a.pre, a.post, a.spread_bps)
+            r = study(d["epoch"], d["close"], a.fix, a.pre, a.post, a.spread_bps,
+                      target_bps=a.target_bps)
         except ValueError as e:
             print(f"  {e}\n")
             continue

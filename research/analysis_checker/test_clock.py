@@ -162,3 +162,44 @@ class Report(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Power(unittest.TestCase):
+    """An underpowered null is not a null, and the report has to say so."""
+
+    def test_a_sample_too_small_to_see_the_effect_gets_no_verdict(self):
+        r = cl.study(*bars(days=60, seed=31), fix="tokyo", target_bps=4.1)
+        self.assertGreater(r["detectable_bps"], r["target_bps"])
+        txt = cl.format_study(r, "frxUSDJPY")
+        self.assertIn("NOT TESTED", txt)
+        self.assertIn("absence of evidence", txt)
+        self.assertIn("No verdict", txt)
+        self.assertNotIn("Does not clear", txt)
+
+    def test_a_sample_large_enough_does_get_a_verdict(self):
+        r = cl.study(*bars(days=900, vol_bps=1.0, seed=32), fix="tokyo", target_bps=4.1)
+        self.assertLess(r["detectable_bps"], r["target_bps"])
+        self.assertIn("Does not clear", cl.format_study(r, "frxUSDJPY"))
+
+    def test_it_says_how_many_days_would_settle_it(self):
+        r = cl.study(*bars(days=60, seed=33), fix="tokyo", target_bps=4.1)
+        self.assertGreater(r["need_days"], r["days"])
+        self.assertIn(f"About {r['need_days']} fix days", cl.format_study(r, "frxUSDJPY"))
+
+    def test_need_days_scales_as_the_square_of_the_floor(self):
+        r = cl.study(*bars(days=250, seed=34), fix="tokyo", target_bps=4.1)
+        want = r["days"] * (r["detectable_bps"] / r["target_bps"]) ** 2
+        self.assertAlmostEqual(r["need_days"], np.ceil(want), delta=1)
+
+    def test_coarse_bars_are_still_usable(self):
+        """15-minute bars buy calendar span; the staleness guard must widen with the bar, not reject
+        every window."""
+        e, c = bars(days=200, gran=900, seed=35)
+        r = cl.study(e, c, "tokyo")
+        self.assertGreater(r["days"], 100)
+        self.assertGreaterEqual(r["max_gap"], 1350.0)
+
+    def test_a_tight_explicit_gap_still_refuses_coarse_bars(self):
+        e, c = bars(days=200, gran=3600, seed=36)
+        with self.assertRaises(ValueError):
+            cl.study(e, c, "tokyo", max_gap=300.0)
