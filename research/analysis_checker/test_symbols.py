@@ -270,3 +270,45 @@ class GrepFields(unittest.TestCase):
         hay = [f"{r['symbol']} {r['display']} {r['market']} {r['submarket']}" for r in rows]
         self.assertTrue(any(re.search("step", h, re.I) for h in hay))
         self.assertFalse(any(re.search("step", f"{r['symbol']} {r['display']}", re.I) for r in rows))
+
+
+class TagBySubmarket(unittest.TestCase):
+    """Deriv's brief response carries no display_name, so every display fell back to the code and the
+    family tagger saw nothing: six untested symbols were reported as "0 worth auditing"."""
+
+    def _row(self, code, sub):
+        return {"symbol": code, "display": code, "market": "synthetic_index", "submarket": sub}
+
+    def test_untested_step_siblings_are_tagged_without_a_display_name(self):
+        for code in ("stpRNG2", "stpRNG3", "stpRNG4", "stpRNG5"):
+            self.assertIsNotNone(sy.tag(self._row(code, "step_index")), code)
+            self.assertFalse(sy.is_closed(self._row(code, "step_index")), code)
+
+    def test_the_measured_step_index_stays_closed_and_untagged(self):
+        r = self._row("stpRNG", "step_index")
+        self.assertIsNone(sy.tag(r))
+        self.assertTrue(sy.is_closed(r))
+
+    def test_range_break_is_tagged_from_its_submarket(self):
+        for code in ("RB100", "RB200"):
+            self.assertIn("Range Break", sy.tag(self._row(code, "range_index")))
+
+    def test_measured_families_are_not_tagged_by_submarket(self):
+        for code, sub in (("R_100", "random_index"), ("BOOM500", "crash_index"), ("JD75", "jump_index")):
+            self.assertIsNone(sy.tag(self._row(code, sub)), code)
+            self.assertTrue(sy.is_closed(self._row(code, sub)), code)
+
+    def test_display_name_tagging_still_works_where_a_name_exists(self):
+        r = {"symbol": "X", "display": "Skew Step Index 90", "market": "Derived", "submarket": ""}
+        self.assertIsNotNone(sy.tag(r))
+
+    def test_the_full_record_is_requested_before_the_brief_one(self):
+        seen = []
+
+        def fake(req, url, timeout=25):
+            seen.append(req.get("active_symbols"))
+            return {"active_symbols": [{"symbol": "RB100", "display_name": "Range Break 100"}]}
+
+        with mock.patch.object(cs, "api", fake):
+            sy.fetch(verbose=False)
+        self.assertEqual(seen[0], "full")

@@ -30,6 +30,10 @@ DATA = os.path.join(HERE, "data")
 DEFAULT_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 
 # Families whose drift is NOT established, keyed by what to look for in the display name.
+STRUCTURED_SUBMARKETS = {
+    "range_index": "Range Break: bounded, with breaks at a stated rate",
+    "step_index": "Step family: fixed-size steps; only stpRNG itself has been measured",
+}
 STRUCTURED = {
     "drift": "Drift Switching: regimes with a stated drift",
     "trek": "Trek: a stated directional bias",
@@ -54,10 +58,10 @@ def fetch(url: Optional[str] = None, timeout: int = 25, verbose: bool = True) ->
     unconditionally, so a field Deriv does not want looked exactly like "no symbols exist"."""
     from analysis_checker.contract_scan import GATEWAYS, try_api
     urls = [url] if url else ([os.environ["TIMI_DERIV_URL"]] if os.environ.get("TIMI_DERIV_URL") else GATEWAYS)
-    variants = [{"active_symbols": "brief"},
-                {"active_symbols": "brief", "product_type": "basic"},
-                {"active_symbols": "full"},
-                {"active_symbols": "full", "product_type": "basic"}]
+    variants = [{"active_symbols": "full"},
+                {"active_symbols": "brief"},
+                {"active_symbols": "full", "product_type": "basic"},
+                {"active_symbols": "brief", "product_type": "basic"}]
     msg, tried = try_api(variants, urls, verbose)
     if msg is None:
         raise RuntimeError("no gateway returned a symbol list. What each one said:\n" + "\n".join(tried))
@@ -149,6 +153,18 @@ def _words(hay: str, keys) -> Optional[str]:
 
 
 def tag(row: Dict) -> Optional[str]:
+    """Which untested family this belongs to, by display name or - when Deriv sends no display name -
+    by submarket. Returns None for a family already measured."""
+    sub = (row.get("submarket") or "").strip().lower()
+    if sub in STRUCTURED_SUBMARKETS:
+        code = (row.get("symbol") or "").strip()
+        if not any(re.fullmatch(p, code, re.I) for p in CLOSED_CODES):
+            return STRUCTURED_SUBMARKETS[sub]
+        return None
+    return _tag_by_name(row)
+
+
+def _tag_by_name(row: Dict) -> Optional[str]:
     """Which untested family a symbol belongs to, if any. Takes precedence over the closed list, because a
     Skew Step index is a Skew Step index whatever else its name contains."""
     hit = _words(f"{row['display']} {row['submarket']}".lower(), STRUCTURED)
