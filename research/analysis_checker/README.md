@@ -283,3 +283,21 @@ The case that needs no arithmetic is the valuable one: **after N ticks the price
 `list_contracts` originally caught every API failure and raised one generic "check the code" message, which hid the actual reason. It now tries four request shapes across three gateways — Deriv runs more than one and they accept different field names — and on failure reports what each attempt actually said. A reply that arrives but carries no contract list is reported as a response-shape change rather than a bad symbol, with the reply's keys, since those are completely different problems with different fixes. Tests assert the real error survives, that more than one gateway is attempted, and that the first working request shape is the one used.
 
     python3 research/analysis_checker/contract_scan.py list --symbol stpRNG
+
+## clock_study.py - the fix-window event study (edge 1)
+
+Tests the Krohn, Mueller and Whelan (JF 2024) finding that the dollar rises before the Tokyo, ECB and
+London fixes and falls after, on Deriv's own prices and spread.
+
+    python3 research/analysis_checker/clock_study.py --symbols frxUSDJPY --fix tokyo
+    python3 research/analysis_checker/clock_study.py --symbols frxEURUSD,frxGBPUSD --fix london
+
+A fix is a clock time, so no external calendar is needed. Tokyo is always 00:55 UTC because Japan has no
+daylight saving; London and ECB shift with their own summer time, handled by zoneinfo rather than by hand.
+
+Three guards, because the effect is about one spread wide:
+  - net of a round trip on each leg, with --spread-bps from Deriv's own specification
+  - against random windows of the same length at other times of day, not against zero
+  - year by year, because the paper reports the effect weakening after 2014
+
+Detection floor is printed, so a null result says whether the sample could have found the effect at all.
