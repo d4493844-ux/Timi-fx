@@ -203,3 +203,76 @@ class Power(unittest.TestCase):
         e, c = bars(days=200, gran=3600, seed=36)
         with self.assertRaises(ValueError):
             cl.study(e, c, "tokyo", max_gap=300.0)
+
+
+class Gotobi(unittest.TestCase):
+    """Japanese settlement days. A commercial flow that must happen is the category that survives
+    publication, so getting the calendar right matters more than usual."""
+
+    def test_the_six_nominal_dates_are_covered(self):
+        g = sorted(d.day for d in cl.gotobi_days(2026, 7))
+        self.assertEqual(len(g), 6)
+
+    def test_a_weekend_settlement_pulls_back_to_friday(self):
+        g = cl.gotobi_days(2026, 11)
+        self.assertIn(cl.datetime(2026, 11, 13).date(), g)     # the 15th is a Sunday
+        self.assertNotIn(cl.datetime(2026, 11, 15).date(), g)
+
+    def test_golden_week_pulls_the_fifth_back_past_four_holidays(self):
+        g = cl.gotobi_days(2026, 5)
+        self.assertIn(cl.datetime(2026, 5, 1).date(), g)
+        for bad in (3, 4, 5, 6):
+            self.assertNotIn(cl.datetime(2026, 5, bad).date(), g)
+
+    def test_month_end_is_used_not_the_thirtieth(self):
+        self.assertIn(cl.datetime(2026, 2, 27).date(), cl.gotobi_days(2026, 2))   # 28th is a Saturday
+
+    def test_every_gotobi_day_is_a_working_day(self):
+        for m in range(1, 13):
+            for d in cl.gotobi_days(2026, m):
+                self.assertLess(d.weekday(), 5, d)
+                self.assertNotIn(d.isoformat(), cl.JP_HOLIDAYS, d)
+
+    def test_is_gotobi_reads_the_tokyo_date(self):
+        from datetime import timezone as tz
+        t = cl.datetime(2026, 11, 12, 23, 0, tzinfo=tz.utc).timestamp()   # 08:00 on the 13th in Tokyo
+        self.assertTrue(cl.is_gotobi(t))
+
+    def test_about_seventy_settlement_days_a_year(self):
+        n = sum(len(cl.gotobi_days(2026, m)) for m in range(1, 13))
+        self.assertTrue(66 <= n <= 74, n)
+
+
+class Split(unittest.TestCase):
+    def test_the_split_is_reported_with_its_own_power(self):
+        r = cl.study(*bars(days=400, seed=41), fix="tokyo")
+        sp = r["split"]
+        self.assertIsNotNone(sp)
+        self.assertGreater(sp["gotobi"]["n"], 30)
+        self.assertGreater(sp["other"]["n"], sp["gotobi"]["n"])
+        self.assertAlmostEqual(sp["detectable_bps"], 1.96 * sp["se_bps"], places=9)
+
+    def test_an_unreadable_split_says_so_rather_than_implying_a_finding(self):
+        r = cl.study(*bars(days=400, seed=42), fix="tokyo")
+        txt = cl.format_study(r, "frxUSDJPY")
+        self.assertIn("GOTOBI SPLIT", txt)
+        self.assertIn("UNDERPOWERED", txt)
+
+    def test_a_planted_gotobi_effect_shows_in_the_split(self):
+        """Plant the rise only on settlement days and check it lands on the gotobi side."""
+        import numpy as np
+        e, c = bars(days=500, seed=43, vol_bps=0.4)
+        r = np.diff(np.log(c), prepend=np.log(c[0]))
+        for t in cl.fix_epochs(e, "tokyo"):
+            if cl.is_gotobi(t):
+                r[(e > t - 120 * 60) & (e <= t)] += 20.0 / 1e4 / 24
+        c2 = c[0] * np.exp(np.cumsum(r))
+        sp = cl.study(e, c2, "tokyo")["split"]
+        self.assertGreater(sp["gotobi"]["mean"], sp["other"]["mean"])
+        self.assertGreater(sp["t"], 2.0)
+
+    def test_the_gold_auction_times_are_available(self):
+        from datetime import timezone as tz
+        for name, hh in (("gold_am", 10), ("gold_pm", 15)):
+            u = cl.datetime.fromtimestamp(cl.fix_epoch(cl.datetime(2026, 1, 15), name), tz.utc)
+            self.assertEqual(u.hour, hh)

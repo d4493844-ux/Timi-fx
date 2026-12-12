@@ -45,7 +45,53 @@ except ImportError:                                    # pragma: no cover
 # name -> (tz, hour, minute) in local time at the fixing centre
 FIXES = {"tokyo": ("Asia/Tokyo", 9, 55),
          "ecb": ("Europe/Berlin", 14, 15),
-         "london": ("Europe/London", 16, 0)}
+         "london": ("Europe/London", 16, 0),
+         "gold_am": ("Europe/London", 10, 30),      # LBMA auction, post-2015 electronic
+         "gold_pm": ("Europe/London", 15, 0)}
+
+# Japanese public holidays. Settlement that falls on one moves to the business day before, so these shift
+# which days carry importer flow. 2025-2027 only; a date outside that range is treated as a working day and
+# the report says so. A wrong entry moves at most a handful of days out of about 70 gotobi days a year.
+JP_HOLIDAYS = {
+    "2025-01-01", "2025-01-13", "2025-02-11", "2025-02-23", "2025-02-24", "2025-03-20", "2025-04-29",
+    "2025-05-03", "2025-05-04", "2025-05-05", "2025-05-06", "2025-07-21", "2025-08-11", "2025-09-15",
+    "2025-09-23", "2025-10-13", "2025-11-03", "2025-11-23", "2025-11-24",
+    "2026-01-01", "2026-01-12", "2026-02-11", "2026-02-23", "2026-03-20", "2026-04-29", "2026-05-03",
+    "2026-05-04", "2026-05-05", "2026-05-06", "2026-07-20", "2026-08-11", "2026-09-21", "2026-09-22",
+    "2026-09-23", "2026-10-12", "2026-11-03", "2026-11-23",
+    "2027-01-01", "2027-01-11", "2027-02-11", "2027-02-23", "2027-03-21", "2027-03-22", "2027-04-29",
+    "2027-05-03", "2027-05-04", "2027-05-05", "2027-07-19", "2027-08-11", "2027-09-20", "2027-09-23",
+    "2027-10-11", "2027-11-03", "2027-11-23"}
+JP_YEARS = (2025, 2027)
+
+
+def _is_workday(d) -> bool:
+    return d.weekday() < 5 and d.isoformat() not in JP_HOLIDAYS
+
+
+def gotobi_days(year: int, month: int) -> set:
+    """Japanese settlement days: the 5th, 10th, 15th, 20th, 25th and the month end, each pulled back to the
+    business day on or before it when it is a weekend or a public holiday.
+
+    Importers settle foreign-currency invoices on these dates and buy dollars into the 9:55 Tokyo fix. It is
+    a commercial flow that has to happen, which is the category that survives being published."""
+    import calendar
+    last = calendar.monthrange(year, month)[1]
+    out = set()
+    for nominal in (5, 10, 15, 20, 25, last):
+        d = datetime(year, month, min(nominal, last)).date()
+        for _ in range(10):
+            if _is_workday(d):
+                out.add(d)
+                break
+            d -= timedelta(days=1)
+    return out
+
+
+def is_gotobi(epoch: float) -> bool:
+    """Judged on the Tokyo calendar date, because that is where the settlement happens."""
+    d = datetime.fromtimestamp(epoch, ZoneInfo("Asia/Tokyo")).date()
+    return d in gotobi_days(d.year, d.month)
 
 
 def fix_epoch(day: datetime, fix: str) -> float:
@@ -95,7 +141,7 @@ def collect(epochs: np.ndarray, closes: np.ndarray, fix: str, pre_min: int, post
         post = window_return(epochs, closes, t, t + post_min * 60, max_gap)
         if pre is None or post is None:
             continue
-        rows.append({"fix_epoch": t, "pre_bps": pre, "post_bps": post,
+        rows.append({"fix_epoch": t, "pre_bps": pre, "post_bps": post, "gotobi": is_gotobi(t),
                      "year": datetime.fromtimestamp(t, timezone.utc).year})
     return {"rows": rows, "days": len(rows)}
 
@@ -163,6 +209,17 @@ def study(epochs: Sequence[float], closes: Sequence[float], fix: str, pre_min: i
         s["net"] = s["mean"] - cost if s["n"] else float("nan")
         by_year[y] = s
     full = stats(strat)
+    gmask = np.array([r["gotobi"] for r in rows], bool)
+    g, ng = stats(strat[gmask]), stats(strat[~gmask])
+    if g["n"] > 1 and ng["n"] > 1:
+        se_d = float(np.sqrt(g["se"] ** 2 + ng["se"] ** 2))
+        split = {"gotobi": g, "other": ng, "diff_bps": g["mean"] - ng["mean"], "se_bps": se_d,
+                 "t": (g["mean"] - ng["mean"]) / se_d if se_d > 0 else 0.0,
+                 "detectable_bps": 1.96 * se_d,
+                 "outside_holiday_range": not (JP_YEARS[0] <= datetime.fromtimestamp(
+                     rows[0]["fix_epoch"], timezone.utc).year <= JP_YEARS[1])}
+    else:
+        split = None
     nullst = stats(nstrat) if len(nstrat) else {"n": 0, "mean": float("nan"), "se": float("nan")}
     return {"fix": fix, "pre_min": pre_min, "post_min": post_min, "days": len(rows),
             "pre": stats(pre), "post": stats(post), "strategy": full,
@@ -174,7 +231,7 @@ def study(epochs: Sequence[float], closes: Sequence[float], fix: str, pre_min: i
             "max_gap": max_gap,
             "need_days": int(np.ceil(len(rows) * (1.96 * full["se"] / target_bps) ** 2))
             if full["se"] > 0 else 0,
-            "span_days": (e[-1] - e[0]) / 86400.0}
+            "split": split, "span_days": (e[-1] - e[0]) / 86400.0}
 
 
 def format_study(r: Dict, symbol: str) -> str:
@@ -196,6 +253,23 @@ def format_study(r: Dict, symbol: str) -> str:
               f"anything below {r['detectable_bps']:.2f} bps, so a null here is an absence of evidence rather",
               f"than evidence of absence. About {r['need_days']} fix days would settle it; there are "
               f"{r['days']}.", ""]
+    sp = r.get("split")
+    if sp:
+        L += ["GOTOBI SPLIT  (Japanese settlement days: importers buy dollars into the 9:55 fix)",
+              f"  gotobi days   {sp['gotobi']['n']:>4}   {sp['gotobi']['mean']:+7.3f} bps  "
+              f"(t {sp['gotobi']['t']:+5.2f})",
+              f"  other days    {sp['other']['n']:>4}   {sp['other']['mean']:+7.3f} bps  "
+              f"(t {sp['other']['t']:+5.2f})",
+              f"  difference           {sp['diff_bps']:+7.3f} bps  (t {sp['t']:+5.2f}); this split can only "
+              f"resolve a gap above {sp['detectable_bps']:.2f} bps"]
+        if sp["detectable_bps"] > abs(sp["diff_bps"]) and abs(sp["t"]) < 2:
+            L += ["  UNDERPOWERED. The all-days result above can be diluted by this split without the split "
+                  "itself",
+                  "  being readable, so neither confirms nor rules out the gotobi flow."]
+        if sp["outside_holiday_range"]:
+            L += [f"  Note: the Japanese holiday list covers {JP_YEARS[0]}-{JP_YEARS[1]} only; days outside "
+                  "that were treated as working days."]
+        L += [""]
     L += ["year      days   gross      net     t", ]
     for y, v in r["by_year"].items():
         L.append(f"{y}    {v['n']:>6}  {v['mean']:+7.3f}  {v['net']:+7.3f}  {v['t']:+5.2f}")
@@ -228,6 +302,7 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--symbols", default="frxUSDJPY")
     ap.add_argument("--fix", default="tokyo", choices=sorted(FIXES))
+    ap.add_argument("--gotobi-only", action="store_true", help="keep only Japanese settlement days")
     ap.add_argument("--pre", type=int, default=120, help="minutes before the fix")
     ap.add_argument("--post", type=int, default=120, help="minutes after")
     ap.add_argument("--gran", type=int, default=300, help="candle size in seconds; the paper uses 5 minutes")
