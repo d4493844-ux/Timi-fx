@@ -111,6 +111,7 @@ def compare_gateways(per_host: Dict[str, object], pattern: Optional[str] = None)
     L.append(f"  union across gateways: {len(union)} distinct symbols")
     if pattern:
         hits = [(c, d) for c, d in sorted(union.items()) if re.search(pattern, f"{c} {d}", re.I)]
+        # union carries code and display only; submarkets were listed above and are searched there.
         L.append("")
         if hits:
             L.append(f"'{pattern}' matched {len(hits)} symbol(s) across all gateways:")
@@ -228,7 +229,15 @@ def main(argv=None) -> None:
     if a.market:
         rows = [r for r in rows if a.market.lower() in f"{r['market']} {r['submarket']}".lower()]
     if a.grep:
-        rows = [r for r in rows if re.search(a.grep, f"{r['symbol']} {r['display']}", re.I)]
+        # The submarket has to be searched too. Deriv's code for Step Index is "stpRNG", which contains no
+        # "step", and the family word only appears in the submarket ("step_index"), so a grep over code and
+        # display name alone silently misses an entire family that is sitting right there.
+        n_before = len(rows)
+        rows = [r for r in rows
+                if re.search(a.grep, f"{r['symbol']} {r['display']} {r['market']} {r['submarket']}", re.I)]
+        if not rows:
+            raise SystemExit(f"nothing matched '{a.grep}' in the code, display name, market or submarket of "
+                             f"{n_before} symbols. Run without --grep to see the full list.")
     if not rows:
         raise SystemExit("nothing matched")
     print(format_list(rows, a.structured))

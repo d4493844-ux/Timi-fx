@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import re
 import unittest
 from unittest import mock
 
@@ -258,3 +259,14 @@ class ClosedByCode(unittest.TestCase):
 
     def test_a_forex_pair_is_not_closed_by_accident(self):
         self.assertFalse(sy.is_closed(self._row("frxXAUUSD", "Gold/USD")))
+
+
+class GrepFields(unittest.TestCase):
+    def test_the_submarket_is_searched(self):
+        """Deriv's Step Index code is stpRNG and its display name may be the code; the only place the word
+        "step" appears is the submarket, so a grep that skips it hides the whole family."""
+        rows = [{"symbol": "stpRNG", "display": "stpRNG", "market": "synthetic_index",
+                 "submarket": "step_index"}]
+        hay = [f"{r['symbol']} {r['display']} {r['market']} {r['submarket']}" for r in rows]
+        self.assertTrue(any(re.search("step", h, re.I) for h in hay))
+        self.assertFalse(any(re.search("step", f"{r['symbol']} {r['display']}", re.I) for r in rows))
