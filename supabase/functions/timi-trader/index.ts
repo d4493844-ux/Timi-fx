@@ -1567,18 +1567,55 @@ function confirmWithIndicators(features: number[], action: string, confidence: n
 // ─────────────────────────────────────────────
 // FETCH CANDLES
 // ─────────────────────────────────────────────
+// Deriv gateways, the one that answers this account first. ws.derivws.com and
+// ws.binaryws.com return 520 for it - verified directly, and the identical list fixed the
+// same silent failure in timi-analysis. This mattered more than it looks: every fetcher
+// below used to resolve [] on a dead socket, so the caller saw fewer than 60 candles,
+// logged "insufficient candles" and moved on. Nine of nine symbols failed that way on
+// every three-minute run with no error anywhere. The reason is now logged.
+const DERIV_GATEWAYS = [
+  "wss://api.derivws.com/trading/v1/options/ws/public",
+  "wss://ws.derivws.com/websockets/v3?app_id=1089",
+  "wss://ws.binaryws.com/websockets/v3?app_id=1089",
+];
+
+// One request across the gateways in order, trying the options-gateway shape
+// (underlying_symbol) and then the v3 shape. Returns the first non-error message, or null.
+async function derivWs(symbol: string, req: Record<string, unknown>,
+                       timeoutMs = 20000): Promise<any | null> {
+  const shapes = [{ ...req, ticks_history: symbol, underlying_symbol: symbol },
+                  { ...req, ticks_history: symbol }];
+  const errs: string[] = [];
+  for (const url of DERIV_GATEWAYS) {
+    for (const body of shapes) {
+      const out: any = await new Promise((resolve) => {
+        let ws: WebSocket;
+        try { ws = new WebSocket(url); } catch (_) { resolve({ __err: "ctor" }); return; }
+        const t = setTimeout(() => { try { ws.close(); } catch (_) {} resolve({ __err: "timeout" }); }, timeoutMs);
+        ws.onopen = () => ws.send(JSON.stringify(body));
+        ws.onmessage = (e: any) => {
+          clearTimeout(t); try { ws.close(); } catch (_) {}
+          try {
+            const d = JSON.parse(e.data);
+            resolve(d.error ? { __err: String(d.error.code || "api_error") } : d);
+          } catch (_) { resolve({ __err: "bad_json" }); }
+        };
+        ws.onerror = () => { clearTimeout(t); try { ws.close(); } catch (_) {} resolve({ __err: "socket" }); };
+      });
+      if (!out.__err) return out;
+      errs.push(`${new URL(url).host}:${out.__err}`);
+      // A socket that will not open is the host's problem, not the request shape's.
+      if (["socket", "timeout", "ctor"].includes(out.__err)) break;
+    }
+  }
+  console.log(`❌ derivWs ${symbol} ${JSON.stringify(req)} failed: ${errs.join(" | ")}`);
+  return null;
+}
+
 async function fetchCandles(symbol: string, granularity: number, count: number): Promise<any[]> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-    const timeout = setTimeout(() => { ws.close(); resolve([]); }, 20000);
-    ws.onopen = () => ws.send(JSON.stringify({ ticks_history: symbol, adjust_start_time: 1, count, end: "latest", granularity, style: "candles" }));
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.candles) { clearTimeout(timeout); ws.close(); resolve(d.candles); }
-      if (d.error)   { clearTimeout(timeout); ws.close(); resolve([]); }
-    };
-    ws.onerror = () => { clearTimeout(timeout); resolve([]); };
-  });
+  const d = await derivWs(symbol,
+    { adjust_start_time: 1, count, end: "latest", granularity, style: "candles" }, 20000);
+  return d?.candles ?? [];
 }
 
 // ─────────────────────────────────────────────
@@ -1587,40 +1624,16 @@ async function fetchCandles(symbol: string, granularity: number, count: number):
 // Used to count ticks since last spike event
 // ─────────────────────────────────────────────
 async function fetchTicks(symbol: string, count: number = 500, end: string | number = "latest"): Promise<any[]> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-    const timeout = setTimeout(() => { ws.close(); resolve([]); }, 25000);
-    ws.onopen = () => ws.send(JSON.stringify({
-      ticks_history: symbol,
-      adjust_start_time: 1,
-      count,
-      end,                 // "latest" or a Unix timestamp (for historical windows)
-      style: "ticks"
-    }));
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.history) { clearTimeout(timeout); ws.close(); resolve(d.history.prices || []); }
-      if (d.error)   { clearTimeout(timeout); ws.close(); resolve([]); }
-    };
-    ws.onerror = () => { clearTimeout(timeout); resolve([]); };
-  });
+  const d = await derivWs(symbol,
+    { adjust_start_time: 1, count, end, style: "ticks" }, 25000);
+  return d?.history?.prices ?? [];
 }
 
 // Also fetch ticks WITH their epoch times — needed to walk windows backward.
 async function fetchTicksWithTimes(symbol: string, count: number, end: string | number = "latest"): Promise<{prices:number[], times:number[]}> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-    const timeout = setTimeout(() => { ws.close(); resolve({prices:[],times:[]}); }, 25000);
-    ws.onopen = () => ws.send(JSON.stringify({
-      ticks_history: symbol, adjust_start_time: 1, count, end, style: "ticks"
-    }));
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.history) { clearTimeout(timeout); ws.close(); resolve({prices:d.history.prices||[], times:d.history.times||[]}); }
-      if (d.error)   { clearTimeout(timeout); ws.close(); resolve({prices:[],times:[]}); }
-    };
-    ws.onerror = () => { clearTimeout(timeout); resolve({prices:[],times:[]}); };
-  });
+  const d = await derivWs(symbol,
+    { adjust_start_time: 1, count, end, style: "ticks" }, 25000);
+  return { prices: d?.history?.prices ?? [], times: d?.history?.times ?? [] };
 }
 
 // ─────────────────────────────────────────────
@@ -6339,7 +6352,11 @@ async function handleRequest(req: Request): Promise<Response> {
 
       // Fetch candles
       const [c1m, c5m] = await Promise.all([fetchCandles(symbol, 60, 200), fetchCandles(symbol, 300, 100)]);
-      if (c1m.length < 60) { scanLog.push(`${symbol}: insufficient candles`); continue; }
+      if (c1m.length < 60) {
+        // Distinguish "the feed gave us nothing" from "this symbol is genuinely thin".
+        scanLog.push(`${symbol}: ${c1m.length === 0 ? "no candles from any gateway" : `only ${c1m.length} candles`}`);
+        continue;
+      }
 
       // ── STEP 2: HMM + OGD Ensemble Regime Detection ──
       // TRUE HMM Viterbi → then OGD ensemble combines with rules + momentum
