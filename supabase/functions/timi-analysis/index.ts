@@ -245,6 +245,145 @@ function baseRate(close: number[], signals: [number, number][], horizon: number,
 
 // ───────────────────────────────────────────────────────── handler
 
+
+// ───────────────────────────────────────────── the actual trade plan
+//
+// Everything above describes the chart. This turns the current setup into entry, stop,
+// targets and a time limit, then runs that SAME plan over the symbol's history to say how
+// often it has worked. The placement rules follow Osler on where orders actually sit:
+//
+//   STOP    beyond the protected level plus a buffer, and past any round number, because
+//           that is where the stop cluster sits and where cascades start.
+//   TARGET  slightly IN FRONT of the opposing level, because take-profit orders cluster
+//           at round numbers and absorb the move before it gets there.
+//
+// A plan is worth taking only when its measured hit rate clears its own breakeven rate,
+// which is (1 + cost) / (1 + R) and is printed beside it.
+
+function trueRange(h: number[], l: number[], c: number[]): number[] {
+  const tr = new Array(h.length);
+  for (let i = 0; i < h.length; i++) {
+    const p = i > 0 ? c[i - 1] : c[0];
+    tr[i] = Math.max(h[i] - l[i], Math.abs(h[i] - p), Math.abs(l[i] - p));
+  }
+  return tr;
+}
+
+// Typical range for each bar's own hour, from PAST days only.
+function seasonalATR(epoch: number[], h: number[], l: number[], c: number[], look = 20): number[] {
+  const tr = trueRange(h, l, c);
+  const out: number[] = new Array(tr.length).fill(NaN);
+  const byHour: Record<number, number[]> = {};
+  for (let i = 0; i < tr.length; i++) {
+    const hh = new Date(epoch[i] * 1000).getUTCHours();
+    (byHour[hh] ||= []).push(i);
+  }
+  for (const idx of Object.values(byHour)) {
+    for (let k = 1; k < idx.length; k++) {
+      const from = Math.max(0, k - look);
+      let sum = 0;
+      for (let j = from; j < k; j++) sum += tr[idx[j]];
+      out[idx[k]] = sum / (k - from);
+    }
+  }
+  let run = 0;                                  // causal fallback, never a global median
+  for (let i = 0; i < tr.length; i++) {
+    const past = i > 0 ? run / i : tr[0];
+    if (!(out[i] > 0) || !isFinite(out[i])) out[i] = past > 0 ? past : tr[0];
+    run += tr[i];
+  }
+  return out;
+}
+
+function roundStep(price: number): number {
+  if (price > 3000) return 10;
+  if (price > 300)  return 1;
+  if (price > 20)   return 0.5;
+  return 0.005;
+}
+
+function nearestRound(price: number, dir: number, step: number): number {
+  return dir > 0 ? Math.ceil(price / step) * step : Math.floor(price / step) * step;
+}
+
+function buildPlan(d: Bars, now: number, side: number, atr: number, spread: number,
+                   pools: any[], setup: string) {
+  if (!(atr > 0)) return null;
+  const entry = d.close[now];
+  const step  = roundStep(entry);
+
+  const look = Math.max(0, now - 10);
+  const ext  = side > 0 ? Math.min(...d.low.slice(look, now + 1))
+                        : Math.max(...d.high.slice(look, now + 1));
+  let stop = ext - side * 0.2 * atr;
+  const rn = nearestRound(stop, -side, step);
+  if (Math.abs(rn - stop) < 0.2 * atr) stop = rn - side * 0.2 * atr;   // clear the cluster
+
+  const minStop = Math.max(1.0 * atr, 10 * spread);
+  if (Math.abs(entry - stop) < minStop) stop = entry - side * minStop;
+  const risk = Math.abs(entry - stop);
+  if (!(risk > 0)) return null;
+
+  const ahead = pools.map((p) => p.level)
+    .filter((lv) => (side > 0 ? lv > entry + 0.5 * atr : lv < entry - 0.5 * atr))
+    .sort((a, b) => (side > 0 ? a - b : b - a));
+  let t1 = ahead.length ? ahead[0] - side * 0.1 * atr : entry + side * 2 * risk;
+  if (Math.abs(t1 - entry) < risk) t1 = entry + side * 1.5 * risk;
+  const t2 = ahead.length > 1 ? ahead[1] - side * 0.1 * atr : null;
+
+  const R = Math.abs(t1 - entry) / risk;
+  const costR = spread / risk;
+  const notes: string[] = [];
+  if (Math.abs(t1 - entry) < 5 * spread)
+    notes.push("First target is under 5 spreads away: cost eats most of the move.");
+  if (risk < 1.5 * atr)
+    notes.push("Stop under 1.5 ATR, where overshoot makes the breakeven rate optimistic.");
+  return { side, entry, stop, t1, t2, timeBars: 24, R, breakeven: (1 + costR) / (1 + R),
+           stopATR: risk / atr, riskPrice: risk, setup, notes };
+}
+
+// The same plan over history. An ambiguous bar counts as a stop.
+function simulatePlan(d: Bars, signals: [number, number][], stopD: number, t1D: number,
+                      timeBars: number, spread: number, atr: number[]) {
+  const rs: number[] = [];
+  let stops = 0, targets = 0, times = 0;
+  for (const [i, side] of signals) {
+    const e = i + 1;
+    if (e >= d.close.length) continue;
+    const a = atr[i];
+    if (!(a > 0)) continue;
+    const mid = d.open[e], fill = mid + side * spread / 2;
+    const stop = mid - side * stopD * a, t1 = mid + side * t1D * a;
+    const risk = stopD * a;
+    let done = false;
+    const last = Math.min(d.close.length - 1, e + timeBars);
+    for (let j = e; j <= last; j++) {
+      const hitS = side > 0 ? d.low[j] <= stop : d.high[j] >= stop;
+      const hitT = side > 0 ? d.high[j] >= t1  : d.low[j]  <= t1;
+      if (hitS) { rs.push(side * (stop - side * spread / 2 - fill) / risk); stops++; done = true; break; }
+      if (hitT) { rs.push(side * (t1   - side * spread / 2 - fill) / risk); targets++; done = true; break; }
+    }
+    if (!done) { rs.push(side * (d.close[last] - side * spread / 2 - fill) / risk); times++; }
+  }
+  if (rs.length < 10) return { n: rs.length, enough: false };
+  const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
+  const varc = rs.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rs.length - 1);
+  return { n: rs.length, enough: true, avgR: mean, seR: Math.sqrt(varc / rs.length),
+           win: rs.filter((x) => x > 0).length / rs.length, stops, targets, times };
+}
+
+// A rate from 12 trades is not 58%. Pull it toward the coin-flip rate in proportion to how
+// few cases there are: a beta prior worth 30 observations.
+function shrink(win: number, n: number, baseline: number, prior = 30) {
+  return (win * n + baseline * prior) / (n + prior);
+}
+
+function gradePlan(ev: number, n: number): string {
+  if (ev > 0.15 && n >= 100) return "A";
+  if (ev > 0 && n >= 50)     return "B";
+  return "C";
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   try {
@@ -283,6 +422,57 @@ Deno.serve(async (req) => {
     const rates: Record<string, any> = {};
     for (const [k, s] of Object.entries(byKind)) rates[k] = baseRate(d.close, s, horizon, costBps);
 
+    // ── the plan ───────────────────────────────────────────────────────────────────
+    // Only built when there is a live setup to build it from. No setup, no plan: the
+    // honest output is "nothing to trade here", not a plan invented to fill the space.
+    const atrArr = seasonalATR(d.epoch, d.high, d.low, d.close);
+    const atrNow = atrArr[now];
+    const spreadPx = d.close[now] * costBps / 1e4;
+    const livePools = pools.filter((p) => p.known_at <= now);
+
+    let planOut: any = null;
+    const freshEvent = events.filter((e) => now - e.bar <= 5).pop();
+    const freshGap   = stillOpen(gaps, d.high, d.low, now).filter((g) => now - g.bar <= 5).pop();
+    const trigger = freshEvent ? { side: freshEvent.dir, setup: freshEvent.kind }
+                  : freshGap   ? { side: freshGap.dir,   setup: "FVG" } : null;
+
+    if (trigger) {
+      const pl = buildPlan(d, now, trigger.side, atrNow, spreadPx, livePools, trigger.setup);
+      if (pl) {
+        // Measure THIS plan, not a generic horizon: same stop, same reward ratio, same clock.
+        const sig = byKind[trigger.setup] ?? [];
+        const same = sig.filter(([, dir]) => dir === trigger.side);
+        const hist = simulatePlan(d, same, pl.stopATR, pl.stopATR * pl.R,
+                                  pl.timeBars, spreadPx, atrArr);
+        // And the same plan entered at random, which is the comparison that matters.
+        let seed = 7;
+        const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+        const picks: [number, number][] = [];
+        for (let t = 0; t < 800; t++)
+          picks.push([Math.floor(rnd() * (d.close.length - pl.timeBars - 3)) + 2, trigger.side]);
+        const nullRun = simulatePlan(d, picks, pl.stopATR, pl.stopATR * pl.R,
+                                     pl.timeBars, spreadPx, atrArr);
+
+        const base = nullRun.enough ? nullRun.win : pl.breakeven;
+        const p = hist.enough ? shrink(hist.win, hist.n, base) : base;
+        const ev = p * pl.R - (1 - p) - spreadPx / pl.riskPrice;
+        planOut = {
+          ...pl,
+          measured: hist, random: nullRun,
+          hit_rate: p, raw_hit_rate: hist.enough ? hist.win : null,
+          expected_R: ev, grade: gradePlan(ev, hist.enough ? hist.n : 0),
+          verdict: !hist.enough
+            ? "Too few past cases of this setup to judge the plan."
+            : ev <= 0
+              ? "Negative expectancy on its own history. Skip."
+              : nullRun.enough && (hist.avgR - nullRun.avgR) <
+                  2 * Math.sqrt(hist.seR ** 2 + nullRun.seR ** 2)
+                ? "Positive, but the same plan entered at random does as well. The barriers are doing the work, not the setup."
+                : "Beats random entries on the same plan. Re-check on another stretch before risking anything.",
+        };
+      }
+    }
+
     const recent = events.filter((e) => e.bar <= now).slice(-3);
     return new Response(JSON.stringify({
       symbol, granularity, bars: d.close.length,
@@ -293,7 +483,7 @@ Deno.serve(async (req) => {
       gaps:   stillOpen(gaps, d.high, d.low, now).filter((g) => now - g.bar <= 50).slice(-4),
       blocks: obs.filter((o) => now - o.known_at <= 50).slice(-3),
       pools:  pools.filter((p) => p.known_at <= now && now - p.known_at <= 80).slice(-4),
-      rates, horizon, cost_bps: costBps,
+      rates, horizon, cost_bps: costBps, plan: planOut, atr: atrNow,
       watchlist: cfg?.symbols ?? [],
       note: "Confidence is the measured win rate of that setup on this symbol, net of spread, "
           + "against random entries. It is not a model score.",

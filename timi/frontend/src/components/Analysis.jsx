@@ -72,6 +72,46 @@ export default function Analysis() {
         </Card>
       )}
 
+      {d && d.plan && (
+        <Card title={`Plan · ${txt(d.plan.setup)} ${d.plan.side > 0 ? "long" : "short"}`}
+              tone={d.plan.grade === "C" ? "down" : "up"}>
+          <div style={{ display:"flex", gap:s[2], marginBottom:s[3] }}>
+            <Stat label="Entry"  value={num(d.plan.entry)} sub="at market" />
+            <Stat label="Stop"   value={num(d.plan.stop)}  tone="down"
+                  sub={`${fix(d.plan.stopATR, 1)} ATR`} />
+            <Stat label="Target" value={num(d.plan.t1)}    tone="up"
+                  sub={`${fix(d.plan.R, 2)} : 1`} />
+          </div>
+          {d.plan.t2 && <Row label="Second target" value={num(d.plan.t2)} tone="up" />}
+          <Row label="Time stop" value={`${txt(d.plan.timeBars)} bars`} tone="muted" />
+          <Row label="Needs to win" value={pct(d.plan.breakeven)} tone="warn" />
+          <Row label="Has won"
+               value={d.plan.measured?.enough
+                 ? `${pct(d.plan.hit_rate)} (${txt(d.plan.measured.n)} cases)`
+                 : `too few cases (${txt(d.plan.measured?.n, "0")})`}
+               tone={d.plan.measured?.enough && d.plan.hit_rate > d.plan.breakeven ? "up" : "down"} />
+          <Row label="Same plan, random entries"
+               value={d.plan.random?.enough ? pct(d.plan.random.win) : "—"} tone="muted" />
+          <Row label="Expected value" value={`${fix(d.plan.expected_R, 3)} R`}
+               tone={d.plan.expected_R > 0 ? "up" : "down"} />
+          <div style={{ display:"flex", alignItems:"center", gap:s[2], marginTop:s[3] }}>
+            <Badge tone={d.plan.grade === "A" ? "up" : d.plan.grade === "B" ? "accent" : undefined}>
+              GRADE {txt(d.plan.grade)}
+            </Badge>
+            <span style={{ ...t.small, color:c.muted }}>{txt(d.plan.verdict)}</span>
+          </div>
+          {Array.isArray(d.plan.notes) && d.plan.notes.map((n, i) => (
+            <Note key={i} tone="down">{n}</Note>
+          ))}
+        </Card>
+      )}
+
+      {d && !d.plan && (
+        <Card title="Plan">
+          <Empty>No live setup in the last 5 bars. Nothing to trade here right now.</Empty>
+        </Card>
+      )}
+
       {d && (
         <>
           <div style={{ display:"flex", gap:s[2], marginBottom:s[3] }}>
