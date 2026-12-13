@@ -417,6 +417,10 @@ Deno.serve(async (req) => {
     const horizon     = Number(pick("horizon", 10));
     const costBps     = Number(pick("spread", 2));
     const count       = Math.min(5000, Number(pick("count", 5000)));
+    // Name a setup to measure it whether or not it is live right now, with plan geometry
+    // fixed by rule rather than by today's pools. That is what makes a comparison ACROSS
+    // symbols apples to apples: same stop, same reward ratio, same clock everywhere.
+    const forceSetup  = String(pick("setup", "")).trim();
 
     // Touch bot_config with the service key so the symbol list stays server-side
     // too. The token is read but never returned.
@@ -447,6 +451,38 @@ Deno.serve(async (req) => {
     const atrNow = atrArr[now];
     const spreadPx = d.close[now] * costBps / 1e4;
     const livePools = pools.filter((p) => p.known_at <= now);
+
+    // ── family test ────────────────────────────────────────────────────────────────
+    // One named setup, identical geometry, pooled over both directions. Deriv's volatility
+    // indices are one generator at different vol scalings, so a setup that works on one of
+    // them and not its siblings has no mechanism behind it. This is how that gets checked.
+    let family: any = null;
+    if (forceSetup) {
+      const sig = (byKind[forceSetup] ?? []) as [number, number][];
+      const stopU = Math.max(1.0, 10 * spreadPx / atrNow);   // stop, in ATR
+      const tgtU  = 1.5 * stopU;                             // target, in ATR
+      const tb    = Math.min(240, Math.max(12, Math.round(tgtU * tgtU)));
+      const hist  = simulatePlan(d, sig, stopU, tgtU, tb, spreadPx, atrArr);
+
+      // Random entries with the SAME long/short mix, so direction cannot explain a gap.
+      const longShare = sig.length ? sig.filter(([, dr]) => dr > 0).length / sig.length : 0.5;
+      let seed = 11;
+      const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+      const picks: [number, number][] = [];
+      for (let t = 0; t < 1500; t++)
+        picks.push([Math.floor(rnd() * (d.close.length - tb - 3)) + 2, rnd() < longShare ? 1 : -1]);
+      const nullRun = simulatePlan(d, picks, stopU, tgtU, tb, spreadPx, atrArr);
+
+      const both   = hist.enough && nullRun.enough;
+      const seEdge = both ? Math.sqrt(hist.seR ** 2 + nullRun.seR ** 2) : null;
+      const edgeR  = both ? hist.avgR - nullRun.avgR : null;
+      family = {
+        setup: forceSetup, stop_atr: stopU, target_atr: tgtU, time_bars: tb,
+        long_share: longShare, measured: hist, random: nullRun,
+        edge_R: edgeR, floor_R: seEdge ? 1.96 * seEdge : null,
+        edge_t: edgeR !== null && seEdge ? edgeR / seEdge : null,
+      };
+    }
 
     let planOut: any = null;
     const freshEvent = events.filter((e) => now - e.bar <= 5).pop();
@@ -517,7 +553,7 @@ Deno.serve(async (req) => {
       gaps:   stillOpen(gaps, d.high, d.low, now).filter((g) => now - g.bar <= 50).slice(-4),
       blocks: obs.filter((o) => now - o.known_at <= 50).slice(-3),
       pools:  pools.filter((p) => p.known_at <= now && now - p.known_at <= 80).slice(-4),
-      rates, horizon, cost_bps: costBps, plan: planOut, atr: atrNow, spread_px: spreadPx,
+      rates, horizon, cost_bps: costBps, plan: planOut, family, atr: atrNow, spread_px: spreadPx,
       bar_spreads: atrNow > 0 && spreadPx > 0 ? atrNow / spreadPx : null,
       // So a null plan is not a dead end: say when the last setup was, and how stale it is.
       last_setup: events.length
