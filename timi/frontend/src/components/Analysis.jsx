@@ -108,7 +108,15 @@ export default function Analysis() {
 
       {d && !d.plan && (
         <Card title="Plan">
-          <Empty>No live setup in the last 5 bars. Nothing to trade here right now.</Empty>
+          <Empty>
+            {d.last_setup
+              ? `No live setup. The last was ${txt(d.last_setup.kind)} ${d.last_setup.dir > 0 ? "long" : "short"}, ${txt(d.last_setup.age_bars)} bars ago.`
+              : "No structure events in this window. Nothing to trade here right now."}
+          </Empty>
+          {d.bar_spreads != null && (
+            <Row label="One bar's range" value={`${fix(d.bar_spreads, 1)} spreads`}
+                 tone={d.bar_spreads < 10 ? "down" : "muted"} />
+          )}
         </Card>
       )}
 

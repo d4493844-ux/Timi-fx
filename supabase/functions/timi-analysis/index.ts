@@ -503,6 +503,12 @@ Deno.serve(async (req) => {
       blocks: obs.filter((o) => now - o.known_at <= 50).slice(-3),
       pools:  pools.filter((p) => p.known_at <= now && now - p.known_at <= 80).slice(-4),
       rates, horizon, cost_bps: costBps, plan: planOut, atr: atrNow, spread_px: spreadPx,
+      bar_spreads: atrNow > 0 && spreadPx > 0 ? atrNow / spreadPx : null,
+      // So a null plan is not a dead end: say when the last setup was, and how stale it is.
+      last_setup: events.length
+        ? { kind: events[events.length - 1].kind, dir: events[events.length - 1].dir,
+            age_bars: now - events[events.length - 1].bar }
+        : null,
       watchlist: cfg?.symbols ?? [],
       note: "Confidence is the measured win rate of that setup on this symbol, net of spread, "
           + "against random entries. It is not a model score.",
