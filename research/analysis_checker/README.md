@@ -301,3 +301,25 @@ Three guards, because the effect is about one spread wide:
   - year by year, because the paper reports the effect weakening after 2014
 
 Detection floor is printed, so a null result says whether the sample could have found the effect at all.
+
+## Long-feed rerun: gotobi and gold hours on history back to 2000
+
+`long_feed.py` reruns the two tests that Deriv's 366 days of intraday history could not resolve. The gotobi split's floor was 6.80 bps and the gold hour contrast's was 1.97 bps/hour, both above the published effects. On 1-minute history from 2000 the expected floors are about 1.4 bps and 0.45 bps/hour. It measures the gross effect on the long feed, checks once that the feed moves with Deriv's prices, and charges Deriv's spread on top. It reads files and candles only.
+
+The feed is HistData.com's free 1-minute ASCII bars, downloaded in a browser, one ZIP per year (one per month for the current year), dropped unopened into `research/analysis_checker/data/histdata/`. USDJPY runs from 2000, XAUUSD from about 2009. HistData stamps bars in EST with no daylight saving, so the loader adds 5 hours all year. A Dukascopy CSV exported from its website in GMT, or an `epoch,open,high,low,close` file, loads too. The merged feed is cached as `data/long_feed_<SYMBOL>.npz`. Dukascopy is not fetched automatically, because its data API now sits behind a bot check.
+
+What runs, fixed before the long feed was seen:
+
+- **Transfer check:** Deriv `frxUSDJPY` and `frxXAUUSD` 15-minute returns against the feed over the overlap, at clock lags from -60 to +60 minutes. It needs 0.95 at lag 0. A best match at another lag means the feed's clock is wrong. The fix-window return is also measured on both feeds on the same days.
+- **Gotobi split:** the paper's window, 415 minutes before the 09:55 JST fix and 125 after. Gotobi days are compared with other days, and all days with random windows at other times of day (the Ito and Yamada all-days claim). It is split by era (default 2000-2009, 2010-2019, 2020 on) and by year. Japanese bank holidays come from rules covering 2000 onward, checked against clock_study's 2025-2027 list. They are dropped because there is no fix on them. Mondays mostly drop out because 03:00 JST Monday is before the market reopens.
+- **Gold hour profile:** pooled observations per hour, as the corrected session_study does. An eastern hour (01:00-08:00 UTC) is compared with any other hour, by era. The long-the-east-block trade is shown net of the spread.
+
+Windows are measured at bar close (open stamp plus bar length), so the 09:55 price really is 09:55's. Every line prints its detection floor and says CANNOT RESOLVE when the floor sits above the published effect. `--spread SYMBOL=bps` is Deriv's quoted spread, the cost of one round trip. Without it the spread comes from `parser.COST_PIPS`. The reversal is charged two round trips, and every cost line is shown again at +50% spread. Trials go to the ledger: two plus one per era for gotobi, one plus one per era for gold.
+
+    python3 research/analysis_checker/long_feed.py --inventory
+    python3 research/analysis_checker/long_feed.py
+    python3 research/analysis_checker/long_feed.py --only gotobi --spread USDJPY=0.9
+    python3 research/analysis_checker/long_feed.py --no-deriv --eras 2000-2009,2010-2026
+    python3 research/analysis_checker/test_long_feed.py
+
+Offline tests cover the holiday rules against the existing list and known older dates, gotobi roll-back, the HistData and Dukascopy formats (EST with no summer shift, local-time exports refused), ZIP loading with status files and other pairs ignored, de-duplication, a planted gotobi flow found and a flat feed reported as a null with its floor, the floor halving with four times the data, a planted gold hat shape found and priced, a matching Deriv series passing the transfer check, a one-hour clock offset caught, an unrelated series failing, and an end-to-end run without Deriv. Gotobi days are saved to `data/long_feed_gotobi_days.csv`.
