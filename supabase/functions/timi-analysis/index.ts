@@ -27,7 +27,11 @@ const CORS = {
   "Content-Type": "application/json",
 };
 
+// ws.derivws.com and ws.binaryws.com refuse the connection for this account (HTTP 520
+// from Cloud Shell, "socket error" from here). The options gateway is the one that
+// answers, so it goes first; the other two stay as fallbacks in case that changes.
 const GATEWAYS = [
+  "wss://api.derivws.com/trading/v1/options/ws/public",
   "wss://ws.derivws.com/websockets/v3?app_id=1089",
   "wss://ws.binaryws.com/websockets/v3?app_id=1089",
 ];
@@ -41,15 +45,18 @@ type Bars = { epoch: number[]; open: number[]; high: number[]; low: number[]; cl
 
 async function derivCandles(symbol: string, granularity: number, count: number): Promise<Bars> {
   const errs: string[] = [];
+  const base = { adjust_start_time: 1, count, end: "latest", granularity, style: "candles" };
+  const shapes = [
+    { ...base, ticks_history: symbol, underlying_symbol: symbol },
+    { ...base, ticks_history: symbol },
+  ];
   for (const url of GATEWAYS) {
+   for (const req of shapes) {
     try {
       return await new Promise<Bars>((resolve, reject) => {
         const ws = new WebSocket(url);
         const timer = setTimeout(() => { try { ws.close(); } catch (_) {} reject(new Error("timeout")); }, 20000);
-        ws.onopen = () => ws.send(JSON.stringify({
-          ticks_history: symbol, adjust_start_time: 1, count,
-          end: "latest", granularity, style: "candles",
-        }));
+        ws.onopen = () => ws.send(JSON.stringify(req));
         ws.onmessage = (ev) => {
           const m = JSON.parse(ev.data as string);
           clearTimeout(timer);
@@ -67,7 +74,14 @@ async function derivCandles(symbol: string, granularity: number, count: number):
         };
         ws.onerror = () => { clearTimeout(timer); reject(new Error("socket error")); };
       });
-    } catch (e) { errs.push(`${new URL(url).host}: ${String(e).slice(0, 90)}`); }
+    } catch (e) {
+      const msg = String(e).slice(0, 90);
+      errs.push(`${new URL(url).host} [${Object.keys(req).join(",")}]: ${msg}`);
+      // A socket that will not open is the host's problem, not the request's: stop trying
+      // other shapes on it and move to the next host.
+      if (/socket error|timeout/i.test(msg)) break;
+    }
+   }
   }
   throw new Error("no gateway served candles. " + errs.join(" | "));
 }
