@@ -30,6 +30,8 @@ const CORS = {
 // ws.derivws.com and ws.binaryws.com refuse the connection for this account (HTTP 520
 // from Cloud Shell, "socket error" from here). The options gateway is the one that
 // answers, so it goes first; the other two stay as fallbacks in case that changes.
+const TEXT = { ...CORS, "Content-Type": "text/plain; charset=utf-8" };
+
 const GATEWAYS = [
   "wss://api.derivws.com/trading/v1/options/ws/public",
   "wss://ws.derivws.com/websockets/v3?app_id=1089",
@@ -593,6 +595,46 @@ Deno.serve(async (req) => {
     // fixed by rule rather than by today's pools. That is what makes a comparison ACROSS
     // symbols apples to apples: same stop, same reward ratio, same clock everywhere.
     const forceSetup  = String(pick("setup", "")).trim();
+
+    // ── signal delivery for the EA ─────────────────────────────────────────────────
+    // timi-trader writes signals into mt5_signals; the EA could not see them because
+    // nothing joined the two. These two actions are that join, and they run server-side
+    // with the service key so the EA needs no anon key and mt5_signals needs no RLS
+    // opening. Plain text out, because MQL5 has no JSON parser worth the risk.
+    const action = String(pick("action", "")).trim();
+    if (action === "signals" || action === "consume") {
+      const key = req.headers.get("x-timi-key") ?? String(pick("key", ""));
+      const want = Deno.env.get("TIMI_TRADE_KEY") ?? "";
+      if (!want || key !== want)
+        return new Response("ERR unauthorized\n", { status: 401, headers: TEXT });
+
+      const sbx = createClient(SUPABASE_URL, SERVICE_KEY);
+
+      if (action === "consume") {
+        const id = String(pick("id", "")).trim();
+        if (!id) return new Response("ERR missing id\n", { status: 400, headers: TEXT });
+        const { error } = await sbx.from("mt5_signals")
+          .update({ status: "consumed" }).eq("id", id);
+        return new Response(error ? `ERR ${error.message}\n` : "OK\n",
+                            { status: error ? 500 : 200, headers: TEXT });
+      }
+
+      // Pending, unexpired, oldest first. expires_at is ISO UTC, so no clock ambiguity.
+      const nowIso = new Date().toISOString();
+      const { data, error } = await sbx.from("mt5_signals")
+        .select("id,symbol,action,sl_pct,tp_pct,optimal_hold_mins,expires_at,confidence")
+        .eq("status", "pending").gt("expires_at", nowIso)
+        .order("created_at", { ascending: true }).limit(10);
+      if (error) return new Response(`ERR ${error.message}\n`, { status: 500, headers: TEXT });
+
+      // id|symbol|side|sl_pct|tp_pct|hold_mins|confidence - one per line, nothing else.
+      const lines = (data ?? []).map((r: any) =>
+        [r.id, r.symbol, String(r.action).toUpperCase(),
+         Number(r.sl_pct ?? 0), Number(r.tp_pct ?? 0),
+         Number(r.optimal_hold_mins ?? 0), Number(r.confidence ?? 0)].join("|"));
+      return new Response(lines.length ? lines.join("\n") + "\n" : "",
+                          { status: 200, headers: TEXT });
+    }
 
     // Touch bot_config with the service key so the symbol list stays server-side
     // too. The token is read but never returned.
