@@ -1068,10 +1068,6 @@ function buildFeatures(candles1m: any[], candles5m: any[]): number[] {
 // ─────────────────────────────────────────────
 let HMM_MODEL: any = null;
 let SPECIALIST_MODELS: Record<string, any> = {};
-// EGRESS FIX: parsed ML models are kept in memory between warm invocations and
-// only re-downloaded when a model's trained_at changes. Before this, every run
-// downloaded every model_json (the largest payload in the database).
-const ML_MODEL_CACHE: Record<string, { trained_at: string | null; model: any }> = {};
 
 async function loadSpecialistModels(supabase: any): Promise<void> {
   if (Object.keys(SPECIALIST_MODELS).length > 0) return;
@@ -2445,10 +2441,31 @@ async function getDerivWsUrl(token: string, accountId: string): Promise<string |
 
 // Resolve the authenticated WS URL for trading (real account by default)
 // useDemo=true routes to demo account for testing
-async function getTradingWsUrl(token: string, useDemo: boolean = false): Promise<string | null> {
+// Which Deriv account every trade and every reconciliation lookup runs against.
+//
+// One PAT covers both the real and the demo account - Deriv's /accounts endpoint returns
+// them side by side with an account_type of "real" or "demo", so there is no separate demo
+// token to swap in. The account is chosen in code, and it was chosen as "real" at every
+// call site. This is now a single switch, and it fails SAFE: only the literal string
+// "false" selects the real account. Unset, misspelt, empty - all of those route to demo,
+// because the cost of this defaulting the wrong way is real money and the cost of the
+// other direction is a demo trade.
+function useDemoAccount(): boolean {
+  return (Deno.env.get("TIMI_USE_DEMO") ?? "true").trim().toLowerCase() !== "false";
+}
+
+// The useDemo argument is deliberately ignored. Both call sites passed `false` outright,
+// so honouring it would let a caller route live money past the switch above.
+async function getTradingWsUrl(token: string, _useDemoIgnored: boolean = false): Promise<string | null> {
+  const useDemo = useDemoAccount();
   const accts = await getDerivAccounts(token);
   if (!accts) return null;
   const acctId = useDemo ? accts.demo : accts.real;
+  console.log(`🎯 Deriv account selected: ${useDemo ? "DEMO" : "REAL"} (${acctId})`);
+  if (!acctId) {
+    console.log(`❌ no ${useDemo ? "demo" : "real"} account on this token`);
+    return null;
+  }
   if (!acctId) {
     console.log(`❌ No ${useDemo ? "demo" : "real"} account found`);
     return null;
@@ -2458,7 +2475,7 @@ async function getTradingWsUrl(token: string, useDemo: boolean = false): Promise
 
 
 async function placeTrade(token: string, symbol: string, action: string, stake: number, confidence: number = 65, dynMultiplier: number = 100, fptTpPct: number = 0, fptSlPct: number = 0, holdMins: number = 5) {
-  // NEW DERIV API: get authenticated WS URL via OTP (real account)
+  // Authenticated WS URL via OTP. The account comes from useDemoAccount(), not from here.
   const wsUrl = await getTradingWsUrl(token, false);
   if (!wsUrl) {
     console.log(`❌ placeTrade: could not get authenticated WS URL`);
@@ -5718,7 +5735,11 @@ async function handleRequest(req: Request): Promise<Response> {
       if (dAcctResp.ok) {
         const dAcctData = await dAcctResp.json();
         const dAccounts = dAcctData.data || [];
-        const dRealAcct = dAccounts.find((a: any) => a.account_type === "real");
+        // Size the capital gate on the account that will actually be traded. Reading the
+        // real balance while placing demo trades sizes every stake against money that is
+        // not at risk, and the reverse understates it.
+        const _wantType = useDemoAccount() ? "demo" : "real";
+        const dRealAcct = dAccounts.find((a: any) => a.account_type === _wantType);
         const dRealBalance = dRealAcct ? parseFloat(dRealAcct.balance) : 0;
         if (dRealBalance > 0 && Math.abs(dRealBalance - dbal) > 0.01) {
           dbal = dRealBalance;
@@ -6095,8 +6116,9 @@ async function handleRequest(req: Request): Promise<Response> {
     if (acctResp.ok) {
       const acctData = await acctResp.json();
       const accounts = acctData.data || [];
-      // Use the real account balance
-      const realAcct = accounts.find((a: any) => a.account_type === "real");
+      // The balance of the account actually being traded, not always the real one.
+      const _wantType2 = useDemoAccount() ? "demo" : "real";
+      const realAcct = accounts.find((a: any) => a.account_type === _wantType2);
       const realBalance = realAcct ? parseFloat(realAcct.balance) : 0;
       if (realBalance > 0 && Math.abs(realBalance - balance) > 0.01) {
         balance = realBalance;
@@ -6185,34 +6207,18 @@ async function handleRequest(req: Request): Promise<Response> {
   await updateOpenTradeResults(supabase, token);
 
   // Load ML models
-  // Step 1: tiny metadata query (no model_json). Step 2: download model_json only
-  // for symbols that are new or whose trained_at changed since they were cached.
-  const { data: mlMeta } = await supabase.from("ml_models").select("symbol, trained_at");
-  const mlStale: string[] = [];
-  for (const m of (mlMeta || [])) {
-    const c = ML_MODEL_CACHE[m.symbol];
-    // a null trained_at is always treated as stale, which keeps the old behaviour
-    if (!c || !m.trained_at || c.trained_at !== m.trained_at) mlStale.push(m.symbol);
-  }
-  if (mlStale.length > 0) {
-    const { data: mlRows } = await supabase.from("ml_models")
-      .select("symbol, model_json, trained_at").in("symbol", mlStale);
-    for (const sym of mlStale) delete ML_MODEL_CACHE[sym]; // a model that fails to load is dropped, as before
-    for (const row of (mlRows || [])) {
-      try {
-        const mj = typeof row.model_json === "string" ? JSON.parse(row.model_json) : row.model_json;
-        if (mj?.main_trees && mj?.meta_trees) {
-          ML_MODEL_CACHE[row.symbol] = { trained_at: row.trained_at ?? null, model: mj };
-          console.log(`✅ ${row.symbol}: ${mj.main_trees.length} main + ${mj.meta_trees.length} meta trees (loaded)`);
-        }
-      } catch(e) { console.log(`❌ ${row.symbol}: parse error ${e}`); }
-    }
-  }
+  const { data: mlRows } = await supabase.from("ml_models").select("symbol, model_json, win_rate");
   const ML_MODELS: Record<string, any> = {};
-  for (const m of (mlMeta || [])) {
-    if (ML_MODEL_CACHE[m.symbol]) ML_MODELS[m.symbol] = ML_MODEL_CACHE[m.symbol].model;
+  for (const row of (mlRows || [])) {
+    try {
+      const mj = typeof row.model_json === "string" ? JSON.parse(row.model_json) : row.model_json;
+      if (mj?.main_trees && mj?.meta_trees) {
+        ML_MODELS[row.symbol] = mj;
+        console.log(`✅ ${row.symbol}: ${mj.main_trees.length} main + ${mj.meta_trees.length} meta trees`);
+      }
+    } catch(e) { console.log(`❌ ${row.symbol}: parse error ${e}`); }
   }
-  console.log(`🧠 ML models: ${Object.keys(ML_MODELS).join(", ")} (${mlStale.length} refreshed this run)`);
+  console.log(`🧠 ML models: ${Object.keys(ML_MODELS).join(", ")}`);
 
   const mlSymbols  = Object.keys(ML_MODELS);
   // ── Gold & Symbol Protection ─────────────────────────────────
