@@ -2,6 +2,7 @@ const tabs = [
   { id:"dashboard", icon:"◈",  label:"DASH" },
   { id:"trades",    icon:"◆",  label:"TRADES" },
   { id:"signals",   icon:"◉",  label:"SIGNALS" },
+  { id:"analysis",  icon:"⌁",  label:"ANALYSIS" },
   { id:"news",      icon:"📰", label:"NEWS" },
   { id:"ai",        icon:"🧠", label:"AI" },
   { id:"remote",    icon:"☁️", label:"REMOTE" },
