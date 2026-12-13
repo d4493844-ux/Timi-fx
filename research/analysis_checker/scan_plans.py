@@ -43,8 +43,8 @@ def main() -> None:
         syms = DEFAULT
 
     print(f"\ngranularity {gran}s\n")
-    head = (f"{'symbol':<11} {'bar/spd':>8} {'setup':<7} {'R':>5} {'need':>6} "
-            f"{'won':>6} {'n':>5} {'EV(R)':>7}  verdict")
+    head = (f"{'symbol':<11} {'bar/spd':>8} {'setup':<7} {'n':>5} "
+            f"{'edge(R)':>9} {'floor(R)':>9} {'t':>6} {'gr':>3}  verdict")
     print(head)
     print("-" * len(head))
 
@@ -67,18 +67,28 @@ def main() -> None:
             ls = d.get("last_setup")
             note = (f"no live setup (last {ls['kind']} {ls['age_bars']}b ago)"
                     if ls else "no structure events")
-            print(f"{sym:<11} {bss:>8} {'-':<7} {'-':>5} {'-':>6} {'-':>6} {'-':>5} {'-':>7}  {note}{flag}")
+            print(f"{sym:<11} {bss:>8} {'-':<7} {'-':>5} {'-':>9} {'-':>9} "
+                  f"{'-':>6} {'-':>3}  {note}{flag}")
             continue
 
         m = p.get("measured") or {}
         n = m.get("n", 0)
-        won = p.get("hit_rate")
-        print(f"{sym:<11} {bss:>8} {p['setup']:<7} {p['R']:>5.2f} "
-              f"{p['breakeven']:>5.1%} {won:>5.1%} {n:>5} {p['expected_R']:>7.3f}"
-              f"  {p['grade']} - {p['verdict'][:48]}{flag}")
+
+        def fmt(v, w, nd=3):
+            return f"{v:>{w}.{nd}f}" if isinstance(v, (int, float)) else f"{'-':>{w}}"
+
+        # edge over random is the only honest column here: absolute expectancy carries the
+        # time-stop artifact, which the random baseline carries identically.
+        print(f"{sym:<11} {bss:>8} {p['setup']:<7} {n:>5} "
+              f"{fmt(p.get('edge_R'), 9)} {fmt(p.get('floor_R'), 9)} "
+              f"{fmt(p.get('edge_t'), 6, 2)} {p['grade']:>3}  {p['verdict'][:62]}{flag}")
 
     print("\nbar/spd under 10 means the stop floor, not the chart, is setting the stop.")
-    print("n is how many past cases the hit rate rests on. Under ~50 it is mostly the prior.\n")
+    print("edge(R) is the setup MINUS the same plan entered at random. Absolute expectancy")
+    print("  is inflated by the time stop, which truncates losers; the random baseline")
+    print("  carries the same inflation, so only the difference says anything.")
+    print("floor(R) is 1.96 standard errors: the smallest edge this sample could have seen.")
+    print("An edge below its floor is not a small edge, it is an unmeasured one.\n")
 
 
 if __name__ == "__main__":

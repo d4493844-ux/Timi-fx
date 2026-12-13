@@ -390,9 +390,15 @@ function shrink(win: number, n: number, baseline: number, prior = 30) {
   return (win * n + baseline * prior) / (n + prior);
 }
 
-function gradePlan(ev: number, n: number): string {
-  if (ev > 0.15 && n >= 100) return "A";
-  if (ev > 0 && n >= 50)     return "B";
+// Grade on how far the setup beats the SAME plan entered at random, never on absolute
+// expectancy. A time stop caps a loss below the stop distance while a winner still pays the
+// full R, so a driftless path shows positive expectancy out of nothing. The random column
+// carries that identical artifact, which makes the DIFFERENCE between them the only honest
+// number - and that difference has to clear its own detection floor to mean anything.
+function gradePlan(edgeR: number | null, edgeT: number | null, n: number): string {
+  if (edgeR === null || edgeT === null) return "C";
+  if (edgeR > 0 && edgeT >= 2 && n >= 100) return "A";
+  if (edgeR > 0 && edgeT >= 2 && n >= 50)  return "B";
   return "C";
 }
 
@@ -468,27 +474,36 @@ Deno.serve(async (req) => {
         const base = nullRun.enough ? nullRun.win : pl.breakeven;
         const p = hist.enough ? shrink(hist.win, hist.n, base) : base;
         const ev = p * pl.R - (1 - p) - spreadPx / pl.riskPrice;
+
+        // The setup against the same plan entered at random, with the floor beneath it.
+        const both = hist.enough && nullRun.enough;
+        const seEdge = both ? Math.sqrt(hist.seR ** 2 + nullRun.seR ** 2) : null;
+        const edgeR  = both ? hist.avgR - nullRun.avgR : null;
+        const edgeT  = edgeR !== null && seEdge ? edgeR / seEdge : null;
+        const floorR = seEdge ? 1.96 * seEdge : null;
+
         planOut = {
           ...pl,
           measured: hist, random: nullRun,
           hit_rate: p, raw_hit_rate: hist.enough ? hist.win : null,
-          expected_R: ev, grade: gradePlan(ev, hist.enough ? hist.n : 0),
+          expected_R: ev,                    // carries the time-stop artifact; not an edge
+          random_R: nullRun.enough ? nullRun.avgR : null,
+          edge_R: edgeR, edge_t: edgeT, floor_R: floorR,
+          grade: gradePlan(edgeR, edgeT, hist.enough ? hist.n : 0),
           verdict: !hist.enough
-            ? "Too few past cases of this setup to judge the plan."
-            : ev <= 0
-              ? "Negative expectancy on its own history. Skip."
-              : nullRun.enough && (hist.avgR - nullRun.avgR) <
-                  2 * Math.sqrt(hist.seR ** 2 + nullRun.seR ** 2)
-                ? "Positive, but the same plan entered at random does as well. The barriers are doing the work, not the setup."
-                : "Beats random entries on the same plan. Re-check on another stretch before risking anything.",
+            ? `Only ${hist.n} past cases of this setup. Too few to judge the plan.`
+            : !both
+              ? "No random baseline, so the expectancy cannot be read."
+              : edgeR! <= 0
+                ? `Does ${(-edgeR!).toFixed(3)}R WORSE than random entries on the same plan. Skip.`
+                : edgeT! < 2
+                  ? `Beats random by ${edgeR!.toFixed(3)}R, under the ${floorR!.toFixed(3)}R floor. The barriers are doing the work, not the setup.`
+                  : `Beats random by ${edgeR!.toFixed(3)}R against a ${floorR!.toFixed(3)}R floor. Re-check on another stretch before risking anything.`,
         };
-        // A plan whose trades mostly end on the clock is not being measured, it is being
-        // truncated: time stops cut losers short and flatter expectancy on a random walk.
+        // Trades that mostly end on the clock are not being measured, they are being
+        // truncated, and truncation is what makes a driftless path look profitable.
         if (hist.enough && hist.times / hist.n > 0.4)
-          planOut.notes.push(`${Math.round(100 * hist.times / hist.n)}% of past cases ended on the clock, not at a barrier. The time stop is doing the work.`);
-        planOut = {
-          ...planOut,
-        };
+          planOut.notes.push(`${Math.round(100 * hist.times / hist.n)}% of past cases ended on the clock, not at a barrier. Expected value is inflated by the clock; read the edge over random instead.`);
       }
     }
 

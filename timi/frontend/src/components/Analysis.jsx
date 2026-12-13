@@ -91,9 +91,15 @@ export default function Analysis() {
                  : `too few cases (${txt(d.plan.measured?.n, "0")})`}
                tone={d.plan.measured?.enough && d.plan.hit_rate > d.plan.breakeven ? "up" : "down"} />
           <Row label="Same plan, random entries"
-               value={d.plan.random?.enough ? pct(d.plan.random.win) : "—"} tone="muted" />
-          <Row label="Expected value" value={`${fix(d.plan.expected_R, 3)} R`}
-               tone={d.plan.expected_R > 0 ? "up" : "down"} />
+               value={d.plan.random?.enough
+                 ? `${pct(d.plan.random.win)} · ${fix(d.plan.random.avgR, 3)} R`
+                 : "—"} tone="muted" />
+          <Row label="Edge over random"
+               value={d.plan.edge_R != null ? `${fix(d.plan.edge_R, 3)} R` : "—"}
+               tone={d.plan.edge_R > 0 ? "up" : "down"} />
+          <Row label="Smallest visible edge"
+               value={d.plan.floor_R != null ? `${fix(d.plan.floor_R, 3)} R` : "—"}
+               tone="warn" />
           <div style={{ display:"flex", alignItems:"center", gap:s[2], marginTop:s[3] }}>
             <Badge tone={d.plan.grade === "A" ? "up" : d.plan.grade === "B" ? "accent" : undefined}>
               GRADE {txt(d.plan.grade)}
