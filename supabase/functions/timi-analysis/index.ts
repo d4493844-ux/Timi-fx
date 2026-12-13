@@ -195,11 +195,23 @@ function dealingRange(high: number[], low: number[], upto: number, window = 60) 
   };
 }
 
+const HOUR_FMT: Record<string, Intl.DateTimeFormat> = {};
+
+function hourIn(epoch: number, tz: string): number {
+  HOUR_FMT[tz] ||= new Intl.DateTimeFormat("en-US",
+    { timeZone: tz, hour: "2-digit", hour12: false });
+  return parseInt(HOUR_FMT[tz].format(new Date(epoch * 1000)), 10) % 24;
+}
+
+// Killzones are named in the LOCAL clock of the exchange that owns them, so they have to
+// be computed in that zone. Fixed UTC hours are right in winter and an hour out all
+// summer, which silently mislabels every session for several months of the year.
 function killzone(epoch: number) {
-  const h = new Date(epoch * 1000).getUTCHours();
-  if (h >= 0 && h < 3)   return "asian";
-  if (h >= 7 && h < 10)  return "london";
-  if (h >= 12 && h < 15) return "newyork";
+  const ny = hourIn(epoch, "America/New_York");
+  const ld = hourIn(epoch, "Europe/London");
+  if (ny >= 20)             return "asian";     // Tokyo morning, named in New York time
+  if (ld >= 7 && ld < 10)   return "london";
+  if (ny >= 7 && ny < 10)   return "newyork";
   return "outside";
 }
 
@@ -245,6 +257,142 @@ function baseRate(close: number[], signals: [number, number][], horizon: number,
 
 // ───────────────────────────────────────────────────────── handler
 
+
+// ───────────────────────────────────────────── the read, top down
+//
+// What a trader works out by eye, computed instead. Three things make this sharper than
+// the eye rather than merely faster:
+//
+//   1. Every distance is in ATR, never in price, so "near" means the same thing on gold
+//      as on a volatility index.
+//   2. The yardstick is the hour's OWN typical range, so a big move is big FOR THIS HOUR.
+//      A 1.5x candle at 03:00 is a rarer event than the same candle at 13:30 and should
+//      not read the same.
+//   3. Higher frames are read first and the traded frame is read against them, so a setup
+//      that fights the frame above it gets labelled instead of looking clean alone.
+
+const ALLOWED_GRAN = [60, 120, 180, 300, 600, 900, 1800, 3600, 7200, 14400, 86400];
+
+function higherTF(g: number): number | null {
+  const want = g * 5;                       // 4-6x is the usual separation between frames
+  const up = ALLOWED_GRAN.filter((x) => x > g);
+  if (!up.length) return null;
+  return up.reduce((a, b) => (Math.abs(b - want) < Math.abs(a - want) ? b : a));
+}
+
+// Where this bar's range sits in the distribution for its OWN hour, as a percentile. This
+// is what turns "the range is 12 points" into "this hour is running hotter than usual".
+function rangePercentile(epoch: number[], tr: number[], now: number): number | null {
+  const h = new Date(epoch[now] * 1000).getUTCHours();
+  const same: number[] = [];
+  for (let i = 0; i < now; i++)
+    if (new Date(epoch[i] * 1000).getUTCHours() === h) same.push(tr[i]);
+  if (same.length < 20) return null;
+  const x = tr[now];
+  return same.filter((v) => v <= x).length / same.length;
+}
+
+function describeTF(b: Bars, granularity: number, spreadPx: number) {
+  const n = b.close.length - 1;
+  const ev = structureEvents(b.high, b.low, b.close);
+  const last = ev.length ? ev[ev.length - 1] : null;
+  const atr = seasonalATR(b.epoch, b.high, b.low, b.close)[n];
+  return {
+    granularity, bars: b.close.length, price: b.close[n],
+    trend: last ? last.dir : 0,
+    structure: last ? last.kind : null,
+    structure_age: last ? n - last.bar : null,
+    range: dealingRange(b.high, b.low, n),
+    atr, bar_spreads: spreadPx > 0 ? atr / spreadPx : null,
+    hour_percentile: rangePercentile(b.epoch, trueRange(b.high, b.low, b.close), n),
+  };
+}
+
+// Every level worth marking up, measured in ATR from here and sorted by how close it is.
+function nearbyLevels(b: Bars, now: number, atr: number, pools: any[], range: any,
+                      gaps: any[]) {
+  const px = b.close[now];
+  const out: any[] = [];
+  const add = (name: string, price: number, extra: any = {}) => {
+    if (!isFinite(price) || !(atr > 0)) return;
+    out.push({ name, price, above: price > px,
+               dist_atr: Math.abs(price - px) / atr, ...extra });
+  };
+  add("range high", range.high);
+  add("range low", range.low);
+
+  // The previous day's extremes, which is what most desks actually mark up.
+  const dayOf = (e: number) => Math.floor(e / 86400);
+  const today = dayOf(b.epoch[now]);
+  let ph = -Infinity, pl = Infinity, seen = false;
+  for (let i = now; i >= 0; i--) {
+    const dd = dayOf(b.epoch[i]);
+    if (dd === today - 1) { seen = true; ph = Math.max(ph, b.high[i]); pl = Math.min(pl, b.low[i]); }
+    else if (dd < today - 1) break;
+  }
+  if (seen) { add("prior day high", ph); add("prior day low", pl); }
+
+  // Round numbers matter for a measured reason: stop orders cluster just beyond them and
+  // take-profit orders sit at them, so they are where moves stall and where they cascade.
+  const step = roundStep(px);
+  add("round number above", nearestRound(px, 1, step));
+  add("round number below", nearestRound(px, -1, step));
+
+  for (const p of pools.filter((p: any) => p.known_at <= now).slice(-8))
+    add(`${p.side} liquidity`, p.level);
+  for (const g of stillOpen(gaps, b.high, b.low, now).slice(-5))
+    add(`gap ${g.dir > 0 ? "support" : "resistance"}`, (g.top + g.bottom) / 2,
+        { span_atr: (g.top - g.bottom) / atr });
+
+  return out.sort((a, b2) => a.dist_atr - b2.dist_atr).slice(0, 12);
+}
+
+function readAlignment(frames: any[]) {
+  const dirs = frames.map((f) => f.trend).filter((t) => t !== 0);
+  const names = frames.map((f) =>
+    `${f.granularity}s ${f.trend > 0 ? "up" : f.trend < 0 ? "down" : "flat"}`).join(", ");
+  if (dirs.length < 2)
+    return { score: 0, agree: false, text: `Not enough structure to compare frames (${names}).` };
+  const up = dirs.filter((t) => t > 0).length, dn = dirs.length - up;
+  const score = (up - dn) / dirs.length;
+  if (up === dirs.length)
+    return { score, agree: true, text: `Every frame up (${names}). Longs run with the frames above.` };
+  if (dn === dirs.length)
+    return { score, agree: true, text: `Every frame down (${names}). Shorts run with the frames above.` };
+  return { score, agree: false,
+           text: `Frames disagree (${names}). A setup taken here fights the frame above it.` };
+}
+
+// The price that breaks the read. This is not a stop: it is the point at which the
+// structure that justified the bias stops existing.
+function invalidationLevel(b: Bars, now: number, dir: number) {
+  if (!dir) return null;
+  const { sh, sl } = swings(b.high, b.low);
+  const look = Math.max(0, now - 120);
+  for (let i = now; i >= look; i--) {
+    if (dir > 0 && sl[i])
+      return { price: b.low[i], bars_ago: now - i,
+               note: "A close below this and the up-structure is gone." };
+    if (dir < 0 && sh[i])
+      return { price: b.high[i], bars_ago: now - i,
+               note: "A close above this and the down-structure is gone." };
+  }
+  return null;
+}
+
+// Which killzone, and how long until it changes. Time is a real input here, because most
+// of these setups are only ever claimed to work inside a session window.
+function sessionClock(epoch: number) {
+  const kz = killzone(epoch);
+  let mins: number | null = null;
+  for (let m = 5; m <= 24 * 60; m += 5)
+    if (killzone(epoch + m * 60) !== kz) { mins = m; break; }
+  return { killzone: kz, minutes_until_change: mins,
+           next: mins === null ? null : killzone(epoch + mins * 60),
+           london_hour: hourIn(epoch, "Europe/London"),
+           newyork_hour: hourIn(epoch, "America/New_York"),
+           tokyo_hour: hourIn(epoch, "Asia/Tokyo") };
+}
 
 // ───────────────────────────────────────────── the actual trade plan
 //
@@ -355,32 +503,46 @@ function buildPlan(d: Bars, now: number, side: number, atr: number, spread: numb
 }
 
 // The same plan over history. An ambiguous bar counts as a stop.
+// ONE TRADE AT A TIME per setup. A trigger that fires while the previous trade from the
+// same setup is still open is not an independent observation: an FVG detector fires on
+// almost every bar of a trend, so counting each as a trade understates the standard error
+// by the square root of the overlap and inflates every t in the report. Measured on random
+// walks with these very detectors: 1320 FVG triggers are 159 independent trades, 169 BOS
+// triggers are 103. The same rule has to apply to the random baseline or the comparison
+// breaks, which is why the dedupe lives in here rather than at the call sites.
 function simulatePlan(d: Bars, signals: [number, number][], stopD: number, t1D: number,
                       timeBars: number, spread: number, atr: number[]) {
   const rs: number[] = [];
-  let stops = 0, targets = 0, times = 0;
-  for (const [i, side] of signals) {
+  let stops = 0, targets = 0, times = 0, overlapped = 0;
+  const ordered = [...signals].sort((a, b) => a[0] - b[0]);
+  let freeAt = -1;
+  for (const [i, side] of ordered) {
     const e = i + 1;
     if (e >= d.close.length) continue;
+    if (e < freeAt) { overlapped++; continue; }
     const a = atr[i];
     if (!(a > 0)) continue;
     const mid = d.open[e], fill = mid + side * spread / 2;
     const stop = mid - side * stopD * a, t1 = mid + side * t1D * a;
     const risk = stopD * a;
-    let done = false;
     const last = Math.min(d.close.length - 1, e + timeBars);
+    let exit = last, r = 0, why = "time";
     for (let j = e; j <= last; j++) {
       const hitS = side > 0 ? d.low[j] <= stop : d.high[j] >= stop;
       const hitT = side > 0 ? d.high[j] >= t1  : d.low[j]  <= t1;
-      if (hitS) { rs.push(side * (stop - side * spread / 2 - fill) / risk); stops++; done = true; break; }
-      if (hitT) { rs.push(side * (t1   - side * spread / 2 - fill) / risk); targets++; done = true; break; }
+      if (hitS) { r = side * (stop - side * spread / 2 - fill) / risk; exit = j; why = "stop";   break; }
+      if (hitT) { r = side * (t1   - side * spread / 2 - fill) / risk; exit = j; why = "target"; break; }
     }
-    if (!done) { rs.push(side * (d.close[last] - side * spread / 2 - fill) / risk); times++; }
+    if (why === "time") r = side * (d.close[last] - side * spread / 2 - fill) / risk;
+    if (why === "stop") stops++; else if (why === "target") targets++; else times++;
+    rs.push(r);
+    freeAt = exit + 1;
   }
-  if (rs.length < 10) return { n: rs.length, enough: false };
+  const base = { n: rs.length, triggers: ordered.length, overlapped };
+  if (rs.length < 10) return { ...base, enough: false };
   const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
   const varc = rs.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rs.length - 1);
-  return { n: rs.length, enough: true, avgR: mean, seR: Math.sqrt(varc / rs.length),
+  return { ...base, enough: true, avgR: mean, seR: Math.sqrt(varc / rs.length),
            win: rs.filter((x) => x > 0).length / rs.length, stops, targets, times };
 }
 
@@ -395,10 +557,20 @@ function shrink(win: number, n: number, baseline: number, prior = 30) {
 // full R, so a driftless path shows positive expectancy out of nothing. The random column
 // carries that identical artifact, which makes the DIFFERENCE between them the only honest
 // number - and that difference has to clear its own detection floor to mean anything.
-function gradePlan(edgeR: number | null, edgeT: number | null, n: number): string {
+// One z serves both the printed floor and the grade, so they can never disagree. They did:
+// the floor was 1.96 standard errors and the grade needed 2.0, which made t=1.97 read as
+// clearing the floor while still scoring a C.
+const SINGLE_TEST_Z = 1.96;
+
+function gradePlan(edgeR: number | null, edgeT: number | null, n: number,
+                   absoluteR: number | null): string {
   if (edgeR === null || edgeT === null) return "C";
-  if (edgeR > 0 && edgeT >= 2 && n >= 100) return "A";
-  if (edgeR > 0 && edgeT >= 2 && n >= 50)  return "B";
+  // Beating random is not enough if the plan still loses money. Random entries lose on a
+  // driftless instrument, so a setup that loses slightly less than random can clear the
+  // edge test while costing you every month. That is not a grade, it is a smaller loss.
+  if (absoluteR === null || absoluteR <= 0) return "C";
+  if (edgeR > 0 && edgeT >= SINGLE_TEST_Z && n >= 100) return "A";
+  if (edgeR > 0 && edgeT >= SINGLE_TEST_Z && n >= 50)  return "B";
   return "C";
 }
 
@@ -427,7 +599,18 @@ Deno.serve(async (req) => {
     const sb = createClient(SUPABASE_URL, SERVICE_KEY);
     const { data: cfg } = await sb.from("bot_config").select("symbols").eq("active", true).limit(1).single();
 
-    const d = await derivCandles(symbol, granularity, count);
+    // Top down, and all three at once. A read that ignores the frame above it is how a
+    // clean-looking setup turns out to have been fighting the only trend that mattered.
+    // Higher frames need far fewer bars than the traded one, so this costs little.
+    const htfG = higherTF(granularity);
+    const [baseR, htfR, dayR] = await Promise.allSettled([
+      derivCandles(symbol, granularity, count),
+      htfG ? derivCandles(symbol, htfG, 500) : Promise.reject(new Error("no higher frame")),
+      granularity < 86400 ? derivCandles(symbol, 86400, 300)
+                          : Promise.reject(new Error("already daily")),
+    ]);
+    if (baseR.status !== "fulfilled") throw baseR.reason;
+    const d = baseR.value;
     const now = d.close.length - 1;
 
     const events = structureEvents(d.high, d.low, d.close);
@@ -516,7 +699,8 @@ Deno.serve(async (req) => {
         const seEdge = both ? Math.sqrt(hist.seR ** 2 + nullRun.seR ** 2) : null;
         const edgeR  = both ? hist.avgR - nullRun.avgR : null;
         const edgeT  = edgeR !== null && seEdge ? edgeR / seEdge : null;
-        const floorR = seEdge ? 1.96 * seEdge : null;
+        const floorR = seEdge ? SINGLE_TEST_Z * seEdge : null;
+        const absR   = hist.enough ? hist.avgR : null;   // after cost, the money number
 
         planOut = {
           ...pl,
@@ -525,16 +709,19 @@ Deno.serve(async (req) => {
           expected_R: ev,                    // carries the time-stop artifact; not an edge
           random_R: nullRun.enough ? nullRun.avgR : null,
           edge_R: edgeR, edge_t: edgeT, floor_R: floorR,
-          grade: gradePlan(edgeR, edgeT, hist.enough ? hist.n : 0),
+          absolute_R: absR,
+          grade: gradePlan(edgeR, edgeT, hist.enough ? hist.n : 0, absR),
           verdict: !hist.enough
-            ? `Only ${hist.n} past cases of this setup. Too few to judge the plan.`
+            ? `Only ${hist.n} independent cases of this setup (${hist.overlapped} more overlapped an open trade and were skipped). Too few to judge the plan.`
             : !both
               ? "No random baseline, so the expectancy cannot be read."
               : edgeR! <= 0
                 ? `Does ${(-edgeR!).toFixed(3)}R WORSE than random entries on the same plan. Skip.`
-                : edgeT! < 2
+                : edgeT! < SINGLE_TEST_Z
                   ? `Beats random by ${edgeR!.toFixed(3)}R, under the ${floorR!.toFixed(3)}R floor. The barriers are doing the work, not the setup.`
-                  : `Beats random by ${edgeR!.toFixed(3)}R against a ${floorR!.toFixed(3)}R floor. Re-check on another stretch before risking anything.`,
+                  : absR! <= 0
+                    ? `Beats random by ${edgeR!.toFixed(3)}R but still LOSES ${(-absR!).toFixed(3)}R per trade after cost. Random loses more; that is not an edge you can bank.`
+                    : `Beats random by ${edgeR!.toFixed(3)}R against a ${floorR!.toFixed(3)}R floor, and makes ${absR!.toFixed(3)}R per trade after cost. One declared test on bars it has never seen before any money.`,
         };
         // Trades that mostly end on the clock are not being measured, they are being
         // truncated, and truncation is what makes a driftless path look profitable.
@@ -544,6 +731,29 @@ Deno.serve(async (req) => {
     }
 
     const recent = events.filter((e) => e.bar <= now).slice(-3);
+    // ── the read ───────────────────────────────────────────────────────────────────
+    const frames: any[] = [];
+    if (dayR.status === "fulfilled") frames.push(describeTF(dayR.value, 86400, spreadPx));
+    if (htfR.status === "fulfilled" && htfG) frames.push(describeTF(htfR.value, htfG, spreadPx));
+    frames.push(describeTF(d, granularity, spreadPx));
+
+    const traded = frames[frames.length - 1];
+    const read = {
+      frames,
+      alignment: readAlignment(frames),
+      levels: nearbyLevels(d, now, atrNow, pools, range, gaps),
+      invalidation: invalidationLevel(d, now, traded.trend),
+      session: sessionClock(d.epoch[now]),
+      volatility: {
+        atr: atrNow, spread_px: spreadPx,
+        bar_spreads: spreadPx > 0 ? atrNow / spreadPx : null,
+        hour_percentile: traded.hour_percentile,
+        note: spreadPx > 0 && atrNow / spreadPx < 10
+          ? "One bar's range is under 10 spreads, so cost and not structure will set any stop here. Use a coarser timeframe."
+          : null,
+      },
+    };
+
     return new Response(JSON.stringify({
       symbol, granularity, bars: d.close.length,
       asof: d.epoch[now], price: d.close[now], killzone: killzone(d.epoch[now]),
@@ -553,7 +763,8 @@ Deno.serve(async (req) => {
       gaps:   stillOpen(gaps, d.high, d.low, now).filter((g) => now - g.bar <= 50).slice(-4),
       blocks: obs.filter((o) => now - o.known_at <= 50).slice(-3),
       pools:  pools.filter((p) => p.known_at <= now && now - p.known_at <= 80).slice(-4),
-      rates, horizon, cost_bps: costBps, plan: planOut, family, atr: atrNow, spread_px: spreadPx,
+      read, rates, horizon, cost_bps: costBps, plan: planOut, family,
+      atr: atrNow, spread_px: spreadPx,
       bar_spreads: atrNow > 0 && spreadPx > 0 ? atrNow / spreadPx : null,
       // So a null plan is not a dead end: say when the last setup was, and how stale it is.
       last_setup: events.length

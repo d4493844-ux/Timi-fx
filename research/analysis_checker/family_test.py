@@ -19,6 +19,7 @@ import math
 import sys
 import urllib.error
 import urllib.request
+from statistics import NormalDist
 
 URL = "https://pedbupgjxlcumidwoktc.supabase.co/functions/v1/timi-analysis"
 
@@ -35,26 +36,7 @@ def family_bar(cells: int) -> float:
     """
     if cells <= 1:
         return 1.645
-    p = 0.05 / float(cells)
-    # Acklam-style inverse normal, accurate to ~1e-9 over the range we use.
-    a = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
-         1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00]
-    b = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
-         6.680131188771972e+01, -1.328068155288572e+01]
-    c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
-         -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00]
-    dd = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00,
-          3.754408661907416e+00]
-    if p < 0.02425:
-        q = math.sqrt(-2 * math.log(p))
-        z = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / \
-            ((((dd[0] * q + dd[1]) * q + dd[2]) * q + dd[3]) * q + 1)
-    else:
-        q = p - 0.5
-        r = q * q
-        z = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / \
-            (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1)
-    return abs(z)
+    return NormalDist().inv_cdf(1.0 - 0.05 / float(cells))
 
 
 def ask(symbol: str, gran: int, setup: str, timeout: int = 120):
@@ -73,7 +55,12 @@ def ask(symbol: str, gran: int, setup: str, timeout: int = 120):
 
 def main() -> None:
     args = [a for a in sys.argv[1:]]
-    cells = 144
+    # Default to ONE declared test. A 144-cell bar chosen after seeing a promising t is
+    # not a bar, it is a threshold moved with the answer in view - the same researcher
+    # freedom as retuning a stop after a loss, pointed the safe way. Pass --cells only
+    # with a count written down BEFORE the run. For scale: at n=300 a Sharpe-1.6 edge
+    # clears 1.96 about 54% of the time and 3.39 about 5% of the time.
+    cells = 1
     if "--cells" in args:
         i = args.index("--cells")
         cells = int(args[i + 1])
@@ -110,14 +97,47 @@ def main() -> None:
         clears = "yes" if isinstance(t, (int, float)) and abs(t) >= bar and t > 0 else "no"
         print(f"{sym:<11} {bss:>8} {f['measured']['n']:>6} {f['stop_atr']:>8.2f} "
               f"{f['edge_R']:>9.3f} {f['floor_R']:>9.3f} {t:>6.2f} {clears:>7}")
-        rows.append((sym, f['edge_R'], t, f['measured']['n']))
+        rows.append((sym, f['edge_R'], t, f['measured']['n'],
+                     f['floor_R'] / 1.96, bs if isinstance(bs, (int, float)) else 0.0,
+                     f['stop_atr']))
 
     if rows:
         pos = [r for r in rows if r[1] > 0]
         print(f"\n{len(pos)} of {len(rows)} siblings positive; "
               f"{sum(1 for r in rows if r[2] >= bar)} clear the family bar.")
         print("A setup with a real mechanism should appear across the family. One sibling")
-        print("alone, with the rest at zero, is the shape of noise and not of an edge.\n")
+        print("alone, with the rest at zero, is the shape of noise and not of an edge.")
+        pooled(rows)
+
+
+def pooled(rows) -> None:
+    """Combine the siblings by inverse variance.
+
+    Any one symbol here carries a floor around 0.25R, which is wide enough that a real
+    0.1R edge would hide under it. Pooling halves that floor, and halving the floor is
+    what turns "we could not see an edge" into "there is no edge above this size". The
+    same arithmetic made the gold hour-profile contrast 1.6x sharper.
+
+    Siblings share a wall-clock window, so they are not fully independent and the pooled
+    error is a touch optimistic. Mixed signs across the family are the reassurance: had
+    one common factor been driving them, they would move together instead.
+    """
+    def combine(rs, label):
+        if len(rs) < 2:
+            return
+        w = [1.0 / (r[4] * r[4]) for r in rs]
+        sw = sum(w)
+        edge = sum(wi * r[1] for wi, r in zip(w, rs)) / sw
+        se = math.sqrt(1.0 / sw)
+        print(f"  {label:<34} {edge:+.3f} R  +/- {se:.3f}   "
+              f"floor {1.96 * se:.3f} R   t {edge / se:+.2f}   n={sum(r[3] for r in rs)}")
+
+    print("\npooled across the family, inverse variance weighted:")
+    combine(rows, f"all {len(rows)} siblings")
+    clean = [r for r in rows if r[5] >= 10.0 and r[6] <= 1.05]
+    if clean and len(clean) != len(rows):
+        combine(clean, f"{len(clean)} with a structural stop")
+    print("  (rows where the spread floor binds measure the cost, not the chart)\n")
 
 
 if __name__ == "__main__":

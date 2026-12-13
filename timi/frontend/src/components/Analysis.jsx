@@ -72,6 +72,57 @@ export default function Analysis() {
         </Card>
       )}
 
+      {d && d.read && (
+        <Card title="The read">
+          <Note tone={d.read.alignment?.agree ? "up" : "warn"}>
+            {txt(d.read.alignment?.text)}
+          </Note>
+          {Array.isArray(d.read.frames) && d.read.frames.map((f) => (
+            <Row key={f.granularity}
+                 label={f.granularity >= 86400 ? "daily"
+                        : f.granularity >= 3600 ? `${Math.round(f.granularity / 3600)}h`
+                        : `${Math.round(f.granularity / 60)}m`}
+                 value={`${f.trend > 0 ? "up" : f.trend < 0 ? "down" : "flat"}`
+                        + (f.structure ? ` · ${txt(f.structure)} ${txt(f.structure_age)} bars ago` : "")
+                        + (f.range?.zone ? ` · ${txt(f.range.zone)}` : "")}
+                 tone={f.trend > 0 ? "up" : f.trend < 0 ? "down" : "muted"} />
+          ))}
+          <Row label="Session"
+               value={`${up(d.read.session?.killzone)}`
+                      + (d.read.session?.minutes_until_change
+                         ? ` · ${txt(d.read.session.minutes_until_change)}m to ${txt(d.read.session.next)}`
+                         : "")}
+               tone={d.read.session?.killzone === "outside" ? "muted" : "accent"} />
+          <Row label="This hour's range"
+               value={d.read.volatility?.hour_percentile != null
+                 ? `${pct(d.read.volatility.hour_percentile)} of normal for this hour`
+                 : "—"}
+               tone={d.read.volatility?.hour_percentile > 0.8 ? "warn" : "muted"} />
+          <Row label="One bar"
+               value={d.read.volatility?.bar_spreads != null
+                 ? `${fix(d.read.volatility.bar_spreads, 1)} spreads`
+                 : "—"}
+               tone={d.read.volatility?.bar_spreads < 10 ? "down" : "muted"} />
+          {d.read.invalidation && (
+            <Row label="Read breaks at" value={num(d.read.invalidation.price)} tone="down" />
+          )}
+          {d.read.volatility?.note && <Note tone="down">{d.read.volatility.note}</Note>}
+          {Array.isArray(d.read.levels) && d.read.levels.length > 0 && (
+            <div style={{ marginTop: s[3] }}>
+              <div style={{ ...t.small, color: c.muted, marginBottom: s[1] }}>
+                LEVELS, NEAREST FIRST
+              </div>
+              {d.read.levels.slice(0, 8).map((lv, i) => (
+                <Row key={i}
+                     label={`${lv.above ? "above" : "below"} · ${txt(lv.name)}`}
+                     value={`${num(lv.price)}   ${fix(lv.dist_atr, 1)} ATR`}
+                     tone={lv.dist_atr < 0.5 ? "warn" : "muted"} />
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
       {d && d.plan && (
         <Card title={`Plan · ${txt(d.plan.setup)} ${d.plan.side > 0 ? "long" : "short"}`}
               tone={d.plan.grade === "C" ? "down" : "up"}>
@@ -84,6 +135,11 @@ export default function Analysis() {
           </div>
           {d.plan.t2 && <Row label="Second target" value={num(d.plan.t2)} tone="up" />}
           <Row label="Time stop" value={`${txt(d.plan.timeBars)} bars`} tone="muted" />
+          <div style={{ marginTop: s[3] }}>
+            <div style={{ ...t.small, color: c.muted, marginBottom: s[1] }}>
+              EVIDENCE · RESEARCH ONLY, NOT A GATE ON THE PLAN
+            </div>
+          </div>
           <Row label="Needs to win" value={pct(d.plan.breakeven)} tone="warn" />
           <Row label="Has won"
                value={d.plan.measured?.enough
@@ -97,6 +153,13 @@ export default function Analysis() {
           <Row label="Edge over random"
                value={d.plan.edge_R != null ? `${fix(d.plan.edge_R, 3)} R` : "—"}
                tone={d.plan.edge_R > 0 ? "up" : "down"} />
+          <Row label="Actually makes, after cost"
+               value={d.plan.absolute_R != null ? `${fix(d.plan.absolute_R, 3)} R per trade` : "—"}
+               tone={d.plan.absolute_R > 0 ? "up" : "down"} />
+          <Row label="Overlapping triggers skipped"
+               value={d.plan.measured?.overlapped != null
+                 ? `${txt(d.plan.measured.overlapped)} of ${txt(d.plan.measured.triggers)}`
+                 : "—"} tone="muted" />
           <Row label="Smallest visible edge"
                value={d.plan.floor_R != null ? `${fix(d.plan.floor_R, 3)} R` : "—"}
                tone="warn" />
