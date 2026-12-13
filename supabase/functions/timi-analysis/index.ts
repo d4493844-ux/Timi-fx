@@ -320,6 +320,7 @@ function buildPlan(d: Bars, now: number, side: number, atr: number, spread: numb
   if (Math.abs(rn - stop) < 0.2 * atr) stop = rn - side * 0.2 * atr;   // clear the cluster
 
   const minStop = Math.max(1.0 * atr, 10 * spread);
+  const floorBound = 10 * spread > 1.0 * atr;   // cost, not structure, is setting the stop
   if (Math.abs(entry - stop) < minStop) stop = entry - side * minStop;
   const risk = Math.abs(entry - stop);
   if (!(risk > 0)) return null;
@@ -329,17 +330,28 @@ function buildPlan(d: Bars, now: number, side: number, atr: number, spread: numb
     .sort((a, b) => (side > 0 ? a - b : b - a));
   let t1 = ahead.length ? ahead[0] - side * 0.1 * atr : entry + side * 2 * risk;
   if (Math.abs(t1 - entry) < risk) t1 = entry + side * 1.5 * risk;
-  const t2 = ahead.length > 1 ? ahead[1] - side * 0.1 * atr : null;
+  // A second target exists only if it is actually BEYOND the first. When the 1.5R floor
+  // pushes t1 past the next pool there is no second target, and printing one that sits
+  // behind t1 is nonsense.
+  const t2c = ahead.length > 1 ? ahead[1] - side * 0.1 * atr : null;
+  const t2 = t2c !== null && side * (t2c - t1) > 0.2 * atr ? t2c : null;
 
   const R = Math.abs(t1 - entry) / risk;
   const costR = spread / risk;
+  // Distance travelled on a driftless path goes as the SQUARE ROOT of time, so the bars
+  // needed to reach k ATR go as k^2. A fixed 24-bar clock on an 11-ATR target ends most
+  // trades on the clock, and then the clock is the strategy rather than the setup.
+  const reach = Math.abs(t1 - entry) / atr;
+  const timeBars = Math.min(240, Math.max(12, Math.round(reach * reach)));
   const notes: string[] = [];
+  if (floorBound)
+    notes.push(`Stop is ${(risk / atr).toFixed(1)} ATR because the 10-spread floor binds, not because of structure: one bar's range is only ${(atr / spread).toFixed(1)} spreads. This granularity is too fine for the spread.`);
   if (Math.abs(t1 - entry) < 5 * spread)
     notes.push("First target is under 5 spreads away: cost eats most of the move.");
   if (risk < 1.5 * atr)
     notes.push("Stop under 1.5 ATR, where overshoot makes the breakeven rate optimistic.");
-  return { side, entry, stop, t1, t2, timeBars: 24, R, breakeven: (1 + costR) / (1 + R),
-           stopATR: risk / atr, riskPrice: risk, setup, notes };
+  return { side, entry, stop, t1, t2, timeBars, R, breakeven: (1 + costR) / (1 + R),
+           stopATR: risk / atr, riskPrice: risk, bar_spreads: atr / spread, setup, notes };
 }
 
 // The same plan over history. An ambiguous bar counts as a stop.
@@ -470,6 +482,13 @@ Deno.serve(async (req) => {
                 ? "Positive, but the same plan entered at random does as well. The barriers are doing the work, not the setup."
                 : "Beats random entries on the same plan. Re-check on another stretch before risking anything.",
         };
+        // A plan whose trades mostly end on the clock is not being measured, it is being
+        // truncated: time stops cut losers short and flatter expectancy on a random walk.
+        if (hist.enough && hist.times / hist.n > 0.4)
+          planOut.notes.push(`${Math.round(100 * hist.times / hist.n)}% of past cases ended on the clock, not at a barrier. The time stop is doing the work.`);
+        planOut = {
+          ...planOut,
+        };
       }
     }
 
@@ -483,7 +502,7 @@ Deno.serve(async (req) => {
       gaps:   stillOpen(gaps, d.high, d.low, now).filter((g) => now - g.bar <= 50).slice(-4),
       blocks: obs.filter((o) => now - o.known_at <= 50).slice(-3),
       pools:  pools.filter((p) => p.known_at <= now && now - p.known_at <= 80).slice(-4),
-      rates, horizon, cost_bps: costBps, plan: planOut, atr: atrNow,
+      rates, horizon, cost_bps: costBps, plan: planOut, atr: atrNow, spread_px: spreadPx,
       watchlist: cfg?.symbols ?? [],
       note: "Confidence is the measured win rate of that setup on this symbol, net of spread, "
           + "against random entries. It is not a model score.",
