@@ -1,33 +1,20 @@
 import { useEffect, useState } from "react";
 import useAnalysis from "../hooks/useAnalysis";
+import { Screen, Card, Row, Stat, Badge, Select, Button, Empty, Note } from "./ui";
+import { c, s, t, r } from "../lib/theme";
 
 const SYMBOLS = ["BOOM500","BOOM1000","CRASH500","CRASH1000","JD25","JD50","JD75","JD100",
                  "R_10","R_25","R_50","R_75","R_100","stpRNG","frxXAUUSD","frxEURUSD","frxUSDJPY"];
-const GRANS = [ {v:60,l:"1m"}, {v:300,l:"5m"}, {v:900,l:"15m"}, {v:3600,l:"1h"} ];
+const GRANS = [{v:60,l:"1m"},{v:300,l:"5m"},{v:900,l:"15m"},{v:3600,l:"1h"}];
 
-const C = { bg:"#020810", card:"rgba(6,18,32,0.9)", line:"#0a2540",
-            cyan:"#00d4ff", dim:"#3a6080", text:"#cfe6f5", good:"#22c55e", bad:"#ef4444", warn:"#f59e0b" };
-const mono = { fontFamily:"'Share Tech Mono',monospace" };
-
-function Row({ k, v, color }) {
-  return (
-    <div style={{ display:"flex", justifyContent:"space-between", gap:12, padding:"5px 0",
-                  borderBottom:`1px solid ${C.line}` }}>
-      <span style={{ ...mono, fontSize:11, color:C.dim, letterSpacing:1 }}>{k}</span>
-      <span style={{ ...mono, fontSize:12, color: color || C.text, textAlign:"right" }}>{v}</span>
-    </div>
-  );
-}
-
-function Card({ title, children }) {
-  return (
-    <div style={{ background:C.card, border:`1px solid ${C.line}`, borderRadius:10,
-                  padding:"12px 14px", marginBottom:12 }}>
-      <div style={{ ...mono, fontSize:10, color:C.cyan, letterSpacing:2, marginBottom:8 }}>{title}</div>
-      {children}
-    </div>
-  );
-}
+// Everything below treats every field as possibly missing. The first version
+// guarded the response object but not its contents, so one absent key took the
+// whole page down behind the error boundary.
+const txt  = (v, d = "—") => (v === undefined || v === null || v === "" ? d : String(v));
+const up   = (v, d = "—") => (v === undefined || v === null || v === "" ? d : String(v).toUpperCase());
+const num  = (v, p = 5) => (Number.isFinite(Number(v)) ? Number(v).toPrecision(p) : "—");
+const fix  = (v, n = 2) => (Number.isFinite(Number(v)) ? Number(v).toFixed(n) : "—");
+const pct  = (v) => (Number.isFinite(Number(v)) ? `${(Number(v) * 100).toFixed(0)}%` : "—");
 
 export default function Analysis() {
   const { data, loading, error, run } = useAnalysis();
@@ -35,134 +22,153 @@ export default function Analysis() {
   const [gran, setGran]     = useState(60);
   const [spread, setSpread] = useState(2);
 
-  useEffect(() => { run(symbol, { granularity: gran, spread }); /* eslint-disable-next-line */ }, [symbol, gran]);
+  useEffect(() => { run(symbol, { granularity: gran, spread }); /* eslint-disable-next-line */ },
+            [symbol, gran]);
 
-  const d = data;
-  const trendWord = d?.trend > 0 ? "bullish" : d?.trend < 0 ? "bearish" : "none";
-  const trendCol  = d?.trend > 0 ? C.good : d?.trend < 0 ? C.bad : C.dim;
-  const num = (x, n = 5) => (x === undefined || x === null ? "—" : Number(x).toPrecision(n));
+  const d      = data || null;
+  const range  = d?.range || {};
+  const rates  = d?.rates || {};
+  const events = Array.isArray(d?.events) ? d.events : [];
+  const gaps   = Array.isArray(d?.gaps)   ? d.gaps   : [];
+  const blocks = Array.isArray(d?.blocks) ? d.blocks : [];
+  const pools  = Array.isArray(d?.pools)  ? d.pools  : [];
+  const last   = events.length ? events[events.length - 1] : null;
+
+  const trendWord = d?.trend > 0 ? "Bullish" : d?.trend < 0 ? "Bearish" : "Neutral";
+  const trendTone = d?.trend > 0 ? "up" : d?.trend < 0 ? "down" : undefined;
+  const anyEdge   = Object.values(rates).some(v => v?.beats_random);
 
   return (
-    <div style={{ padding:"14px 14px 90px", minHeight:"100vh", background:C.bg }}>
-      <div style={{ ...mono, fontSize:13, color:C.cyan, letterSpacing:3, marginBottom:4 }}>ANALYSIS</div>
-      <div style={{ ...mono, fontSize:9, color:C.dim, marginBottom:14 }}>
-        MARKET STRUCTURE · MEASURED BASE RATES
-      </div>
-
-      <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:12 }}>
-        <select value={symbol} onChange={e => setSymbol(e.target.value)}
-          style={{ ...mono, fontSize:11, background:C.card, color:C.cyan, border:`1px solid ${C.line}`,
-                   borderRadius:6, padding:"7px 9px", flex:"1 1 130px" }}>
-          {SYMBOLS.map(s => <option key={s} value={s}>{s}</option>)}
-        </select>
-        <select value={gran} onChange={e => setGran(Number(e.target.value))}
-          style={{ ...mono, fontSize:11, background:C.card, color:C.cyan, border:`1px solid ${C.line}`,
-                   borderRadius:6, padding:"7px 9px" }}>
-          {GRANS.map(g => <option key={g.v} value={g.v}>{g.l}</option>)}
-        </select>
+    <Screen
+      title="Analysis"
+      subtitle="Market structure, priced against what it has actually been worth"
+      right={d?.killzone ? <Badge tone="accent">{up(d.killzone)} SESSION</Badge> : null}
+    >
+      <div style={{ display:"flex", gap:s[2], flexWrap:"wrap", marginBottom:s[4] }}>
+        <Select value={symbol} onChange={e => setSymbol(e.target.value)}
+                options={SYMBOLS} flex="1 1 150px" />
+        <Select value={gran} onChange={e => setGran(Number(e.target.value))} options={GRANS} />
         <input type="number" step="0.1" min="0" value={spread}
           onChange={e => setSpread(Number(e.target.value))}
           onBlur={() => run(symbol, { granularity: gran, spread })}
           title="round-trip spread in bps, charged against every base rate"
-          style={{ ...mono, fontSize:11, background:C.card, color:C.text, border:`1px solid ${C.line}`,
-                   borderRadius:6, padding:"7px 9px", width:66 }} />
-        <button onClick={() => run(symbol, { granularity: gran, spread })} disabled={loading}
-          style={{ ...mono, fontSize:11, background: loading ? C.line : C.cyan,
-                   color: loading ? C.dim : "#001018", border:"none", borderRadius:6,
-                   padding:"7px 14px", cursor: loading ? "default" : "pointer", letterSpacing:1 }}>
-          {loading ? "READING…" : "READ"}
-        </button>
+          style={{ ...t.body, fontFamily:t.mono, background:c.raised, color:c.text,
+                   border:`1px solid ${c.lineStrong}`, borderRadius:r.sm,
+                   padding:`${s[2]}px ${s[3]}px`, width:62, outline:"none" }} />
+        <Button onClick={() => run(symbol, { granularity: gran, spread })} disabled={loading}>
+          {loading ? "Reading" : "Read"}
+        </Button>
       </div>
 
       {error && (
-        <div style={{ ...mono, fontSize:11, color:C.bad, background:"rgba(239,68,68,0.08)",
-                      border:`1px solid ${C.bad}`, borderRadius:8, padding:"10px 12px", marginBottom:12 }}>
-          {error}
-        </div>
+        <Card>
+          <Note tone="down">
+            <strong>{error}</strong>
+            <div style={{ marginTop:s[2], color:c.faint }}>
+              If this says the function was not found, deploy <code>timi-analysis</code> from the
+              Supabase dashboard first.
+            </div>
+          </Note>
+        </Card>
       )}
 
       {d && (
         <>
-          <Card title={`${d.symbol} · ${num(d.price)} · ${d.killzone.toUpperCase()} KILLZONE`}>
-            <Row k="STRUCTURE" v={trendWord} color={trendCol} />
-            {d.events?.length > 0 && (
-              <Row k="LAST EVENT"
-                   v={`${d.events[d.events.length-1].kind} @ ${num(d.events[d.events.length-1].level)}`}
-                   color={d.events[d.events.length-1].dir > 0 ? C.good : C.bad} />
-            )}
-            <Row k="RANGE" v={`${num(d.range.low)} – ${num(d.range.high)}`} />
-            <Row k="POSITION" v={`${(d.range.pos*100).toFixed(0)}% · ${d.range.zone}`}
-                 color={d.range.zone === "discount" ? C.good : C.warn} />
-            <Row k="OTE" v={`${num(d.range.ote[0])} – ${num(d.range.ote[1])}`} />
-            <Row k="BARS" v={d.bars} />
+          <div style={{ display:"flex", gap:s[2], marginBottom:s[3] }}>
+            <Stat label="Price" value={num(d.price)} sub={txt(d.symbol)} />
+            <Stat label="Structure" value={trendWord} tone={trendTone}
+                  sub={last ? `${txt(last.kind)} @ ${num(last.level, 4)}` : "no break yet"} />
+            <Stat label="Zone" value={txt(range.zone, "—")}
+                  tone={range.zone === "discount" ? "up" : range.zone === "premium" ? "down" : undefined}
+                  sub={Number.isFinite(range.pos) ? `${(range.pos * 100).toFixed(0)}% of range` : null} />
+          </div>
+
+          <Card title="Dealing range">
+            <Row label="High" value={num(range.high)} />
+            <Row label="Low"  value={num(range.low)} />
+            <Row label="Optimal entry"
+                 value={Array.isArray(range.ote) ? `${num(range.ote[0])} – ${num(range.ote[1])}` : "—"}
+                 tone="muted" />
+            <Row label="Bars read" value={txt(d.bars)} tone="muted" />
           </Card>
 
-          <Card title="OPEN FAIR VALUE GAPS">
-            {d.gaps?.length ? d.gaps.map((g,i) => (
-              <Row key={i} k={`${g.dir>0?"BULLISH":"BEARISH"}`}
-                   v={`${num(g.bottom)} – ${num(g.top)}`} color={g.dir>0?C.good:C.bad} />
-            )) : <div style={{...mono,fontSize:11,color:C.dim}}>none unfilled in the last 50 bars</div>}
+          <Card title="Open fair value gaps">
+            {gaps.length ? gaps.map((g, i) => (
+              <Row key={i} label={g.dir > 0 ? "Bullish gap" : "Bearish gap"}
+                   value={`${num(g.bottom)} – ${num(g.top)}`} tone={g.dir > 0 ? "up" : "down"} />
+            )) : <Empty>None unfilled in the last 50 bars</Empty>}
           </Card>
 
-          {d.blocks?.length > 0 && (
-            <Card title="ORDER BLOCKS">
-              {d.blocks.map((b,i) => (
-                <Row key={i} k={`${b.dir>0?"BULLISH":"BEARISH"} · ${b.kind}`}
-                     v={`${num(b.bottom)} – ${num(b.top)}`} color={b.dir>0?C.good:C.bad} />
+          {blocks.length > 0 && (
+            <Card title="Order blocks">
+              {blocks.map((b, i) => (
+                <Row key={i} label={`${b.dir > 0 ? "Bullish" : "Bearish"} · ${txt(b.kind)}`}
+                     value={`${num(b.bottom)} – ${num(b.top)}`} tone={b.dir > 0 ? "up" : "down"} />
               ))}
             </Card>
           )}
 
-          {d.pools?.length > 0 && (
-            <Card title="LIQUIDITY">
-              {d.pools.map((p,i) => <Row key={i} k={p.side.toUpperCase()} v={num(p.level)} />)}
+          {pools.length > 0 && (
+            <Card title="Liquidity">
+              {pools.map((p, i) => (
+                <Row key={i} label={txt(p.side, "pool")} value={num(p.level)} tone="muted" />
+              ))}
             </Card>
           )}
 
-          <Card title={`WHAT THESE HAVE BEEN WORTH · ${d.horizon} BARS · NET OF ${d.cost_bps} BPS`}>
-            <div style={{ display:"grid", gridTemplateColumns:"1.3fr .6fr .8fr .7fr .8fr .6fr",
-                          gap:4, ...mono, fontSize:9, color:C.dim, letterSpacing:1,
-                          paddingBottom:6, borderBottom:`1px solid ${C.line}` }}>
-              <span>SETUP</span><span style={{textAlign:"right"}}>N</span>
-              <span style={{textAlign:"right"}}>MEAN</span><span style={{textAlign:"right"}}>WIN</span>
-              <span style={{textAlign:"right"}}>RANDOM</span><span style={{textAlign:"right"}}>P</span>
+          <Card title={`Measured · ${txt(d.horizon, "?")} bars forward · net of ${txt(d.cost_bps, "?")} bps`}
+                tone={anyEdge ? "up" : undefined}>
+            <div style={{ display:"grid", gridTemplateColumns:"1.4fr .5fr .8fr .6fr .8fr .6fr",
+                          gap:s[2], ...t.label, color:c.faint,
+                          paddingBottom:s[2], borderBottom:`1px solid ${c.line}` }}>
+              <span>Setup</span>
+              <span style={{textAlign:"right"}}>N</span>
+              <span style={{textAlign:"right"}}>Mean</span>
+              <span style={{textAlign:"right"}}>Win</span>
+              <span style={{textAlign:"right"}}>Random</span>
+              <span style={{textAlign:"right"}}>p</span>
             </div>
-            {Object.entries(d.rates).map(([name, v]) => (
+
+            {Object.keys(rates).length === 0 && <Empty>No setups returned</Empty>}
+
+            {Object.entries(rates).map(([name, v]) => (
               <div key={name} style={{ display:"grid",
-                    gridTemplateColumns:"1.3fr .6fr .8fr .7fr .8fr .6fr", gap:4,
-                    ...mono, fontSize:11, padding:"6px 0", borderBottom:`1px solid ${C.line}`,
-                    color: v.beats_random ? C.good : C.text }}>
-                <span>{name}</span>
-                <span style={{textAlign:"right", color:C.dim}}>{v.n}</span>
-                {v.enough ? (
+                   gridTemplateColumns:"1.4fr .5fr .8fr .6fr .8fr .6fr", gap:s[2],
+                   padding:`${s[2]}px 0`, borderBottom:`1px solid ${c.line}`,
+                   fontFamily:t.mono, ...t.num,
+                   color: v?.beats_random ? c.up : c.text }}>
+                <span style={{ fontFamily:t.ui, ...t.small, color:c.text }}>{name}</span>
+                <span style={{textAlign:"right", color:c.faint}}>{txt(v?.n, "0")}</span>
+                {v?.enough ? (
                   <>
-                    <span style={{textAlign:"right", color: v.mean_bps>0?C.good:C.bad}}>
-                      {v.mean_bps>0?"+":""}{v.mean_bps.toFixed(2)}
+                    <span style={{textAlign:"right",
+                                  color: Number(v.mean_bps) > 0 ? c.up : c.down}}>
+                      {Number(v.mean_bps) > 0 ? "+" : ""}{fix(v.mean_bps)}
                     </span>
-                    <span style={{textAlign:"right"}}>{(v.win*100).toFixed(0)}%</span>
-                    <span style={{textAlign:"right", color:C.dim}}>{v.random_bps.toFixed(2)}</span>
-                    <span style={{textAlign:"right", color: v.p<0.05?C.good:C.dim}}>{v.p.toFixed(3)}</span>
+                    <span style={{textAlign:"right"}}>{pct(v.win)}</span>
+                    <span style={{textAlign:"right", color:c.faint}}>{fix(v.random_bps)}</span>
+                    <span style={{textAlign:"right",
+                                  color: Number(v.p) < 0.05 ? c.up : c.faint}}>{fix(v.p, 3)}</span>
                   </>
                 ) : (
-                  <span style={{ gridColumn:"span 4", textAlign:"right", color:C.dim }}>too few to measure</span>
+                  <span style={{ gridColumn:"span 4", textAlign:"right", ...t.small, color:c.faint }}>
+                    too few to measure
+                  </span>
                 )}
               </div>
             ))}
-            <div style={{ ...mono, fontSize:10, color:C.dim, marginTop:10, lineHeight:1.5 }}>
-              {Object.values(d.rates).some(v => v.beats_random)
+
+            <Note>
+              {anyEdge
                 ? "A setup beat random entries here. One symbol and one horizon is not a finding — re-run on another symbol and another stretch before acting on it."
                 : "None of these beat random entries after the spread. Use the read as a description of where price is, not as a reason to take the trade."}
-            </div>
-            <div style={{ ...mono, fontSize:9, color:C.dim, marginTop:8, opacity:0.75 }}>{d.note}</div>
+            </Note>
+            {d.note && <Note>{d.note}</Note>}
           </Card>
         </>
       )}
 
-      {!d && !loading && !error && (
-        <div style={{ ...mono, fontSize:11, color:C.dim, textAlign:"center", padding:"40px 0" }}>
-          pick a symbol and press READ
-        </div>
-      )}
-    </div>
+      {!d && !loading && !error && <Empty>Pick a symbol and press Read</Empty>}
+    </Screen>
   );
 }
