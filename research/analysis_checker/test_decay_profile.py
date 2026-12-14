@@ -196,6 +196,21 @@ class TestGuards(unittest.TestCase):
         self.assertTrue(r.get("worse_than_random"))
         self.assertGreaterEqual(r["n_negative"], 16)
 
+    def test_side_filter_keeps_only_that_direction(self):
+        """A blended sample averages the two sides. On a spike instrument they are not
+        mirror images, so a result belonging to one side can vanish in the blend."""
+        d, sigs = drifted(seed=8, drift=0.5)
+        for k, s_ in enumerate(sigs):
+            s_["side"] = 1.0 if k % 2 == 0 else -1.0
+        longs = [s_ for s_ in sigs if float(s_["side"]) == 1.0]
+        self.assertGreater(len(longs), 0)
+        self.assertLess(len(longs), len(sigs))
+        r_all = dp.analyse(d, sigs, 10, n_boot=200, cost_bps=2.0)
+        r_buy = dp.analyse(d, longs, 10, n_boot=200, cost_bps=2.0)
+        self.assertEqual(r_buy["n"], len(longs))
+        self.assertAlmostEqual(r_buy["long_share"], 1.0, places=6)
+        self.assertLess(r_buy["n"], r_all["n"])
+
     def test_a_flat_setup_is_not_called_worse_than_random(self):
         d = bars(4000, seed=5)
         r = dp.analyse(d, plain_signals(d), 20, n_boot=300, cost_bps=2.0)

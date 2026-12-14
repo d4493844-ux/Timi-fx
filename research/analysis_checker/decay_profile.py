@@ -419,6 +419,10 @@ def main(argv=None) -> None:
     ap.add_argument("--boot", type=int, default=BOOTSTRAPS)
     ap.add_argument("--control", action="store_true",
                     help="this symbol has no drift by construction; check the pipeline")
+    ap.add_argument("--side", choices=("buy", "sell"),
+                    help="measure one direction only. A blended sample hides a result "
+                         "that belongs to one side: on a spike instrument the two sides "
+                         "are not mirror images, so each needs its own profile.")
     a = ap.parse_args(argv)
 
     from analysis_checker import signal_bridge as sb
@@ -427,6 +431,15 @@ def main(argv=None) -> None:
     sigs = [s for s in sigs if str(s.get("symbol", "")).strip().lower() == want]
     if not sigs:
         raise SystemExit(f"no signals for {want!r} in {a.signals}")
+    label = f"{a.symbol} decay profile"
+    if a.side:
+        keep = 1.0 if a.side == "buy" else -1.0
+        before = len(sigs)
+        sigs = [s_ for s_ in sigs if float(s_["side"]) == keep]
+        if not sigs:
+            raise SystemExit(f"no {a.side} signals for {want!r} "
+                             f"({before} signals of the other side)")
+        label = f"{a.symbol} {a.side.upper()} decay profile"
     if a.gran == 60:
         d, note = sb.minute_candles(a.symbol, a.pages)
         if note:
@@ -435,7 +448,7 @@ def main(argv=None) -> None:
         from analysis_checker import walk_forward as wf
         d = wf.load_bars(a.symbol, a.gran, a.pages)
     r = analyse(d, sigs, a.horizon, a.boot, cost_bps=a.cost_bps)
-    print(format_report(r, f"{a.symbol} decay profile", a.control))
+    print(format_report(r, label, a.control))
 
 
 if __name__ == "__main__":
