@@ -1067,6 +1067,12 @@ function buildFeatures(candles1m: any[], candles5m: any[]): number[] {
 // States: 0=Uptrend 1=Downtrend 2=Ranging 3=HighVol
 // ─────────────────────────────────────────────
 let HMM_MODEL: any = null;
+// Warm-instance cache for the gradient-boosted models. Edge Function globals survive
+// while an instance stays warm, which is what makes this worth having at all.
+let ML_CACHE: Record<string, any> = {};
+let ML_CACHE_AT = 0;
+const ML_CACHE_TTL_MS = 30 * 60 * 1000;
+
 let SPECIALIST_MODELS: Record<string, any> = {};
 
 async function loadSpecialistModels(supabase: any): Promise<void> {
@@ -6219,14 +6225,44 @@ async function handleRequest(req: Request): Promise<Response> {
   // Fix 5: Update open trade results so AI Brain has real win/loss data
   await updateOpenTradeResults(supabase, token);
 
-  // Load ML models
-  const { data: mlRows } = await supabase.from("ml_models").select("symbol, model_json, win_rate");
+  // Load ML models.
+  //
+  // This used to be an unfiltered, uncached `select("symbol, model_json, win_rate")`
+  // on every intraday cycle. The cron runs this engine every 3 minutes, so that is
+  // 480 full downloads a day of every serialised tree model in the table, including
+  // models for symbols this cycle is not scanning. On a 5 GB monthly egress budget
+  // that single line was the budget.
+  //
+  // Two changes: ask only for the symbols actually being scanned, and keep a warm
+  // cache so a reused instance does not refetch. The TTL is there because
+  // timi-retrain rewrites these rows on its own schedule and a cycle running on a
+  // half-hour-old model is fine; a cycle that costs 300 MB a day is not.
+  // cfg.symbols is the list this cycle will actually scan. Downstream, ML_MODELS is
+  // intersected with it anyway ("INTERSECTION only" below), so filtering here changes
+  // nothing about which symbols trade - only how much is pulled over the wire.
+  const _mlWant: string[] = Array.from(new Set(
+    ((cfg.symbols as any[]) || []).map((x: any) => String(x)).filter((x: string) => x.length > 0)));
+  const _mlNow = Date.now();
+  if (_mlNow - ML_CACHE_AT > ML_CACHE_TTL_MS) { ML_CACHE = {}; ML_CACHE_AT = _mlNow; }
+  const _mlMissing = _mlWant.filter((x) => !(x in ML_CACHE));
+  let mlRows: any[] = [];
+  if (_mlMissing.length > 0) {
+    const q = await supabase.from("ml_models")
+      .select("symbol, model_json, win_rate").in("symbol", _mlMissing);
+    mlRows = q.data || [];
+    console.log(`🧠 ml_models fetched ${mlRows.length} of ${_mlWant.length} ` +
+                `(${_mlWant.length - _mlMissing.length} served from cache)`);
+  } else if (_mlWant.length > 0) {
+    console.log(`🧠 ml_models all ${_mlWant.length} served from cache, no egress`);
+  }
   const ML_MODELS: Record<string, any> = {};
-  for (const row of (mlRows || [])) {
+  for (const k of Object.keys(ML_CACHE)) if (_mlWant.includes(k)) ML_MODELS[k] = ML_CACHE[k];
+  for (const row of mlRows) {
     try {
       const mj = typeof row.model_json === "string" ? JSON.parse(row.model_json) : row.model_json;
       if (mj?.main_trees && mj?.meta_trees) {
         ML_MODELS[row.symbol] = mj;
+        ML_CACHE[row.symbol]  = mj;
         console.log(`✅ ${row.symbol}: ${mj.main_trees.length} main + ${mj.meta_trees.length} meta trees`);
       }
     } catch(e) { console.log(`❌ ${row.symbol}: parse error ${e}`); }
