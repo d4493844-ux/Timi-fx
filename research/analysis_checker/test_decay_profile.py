@@ -6,8 +6,9 @@ os.environ["TIMI_TRIAL_LOG"] = "off"
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import decay_profile as dp
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from analysis_checker import decay_profile as dp  # noqa: E402
 
 
 def bars(n=4000, vol=1.0, seed=3, drift_after=None, drift=0.0):

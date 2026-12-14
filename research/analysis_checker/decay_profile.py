@@ -40,11 +40,15 @@ independence.
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-import plan
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from analysis_checker import plan  # noqa: E402
 
 BLOCK = 5            # signals per bootstrap block, matching risk_sim.py
 BOOTSTRAPS = 1000
@@ -353,7 +357,7 @@ def main(argv=None) -> None:
                     help="this symbol has no drift by construction; check the pipeline")
     a = ap.parse_args(argv)
 
-    import signal_bridge as sb
+    from analysis_checker import signal_bridge as sb
     sigs = sb.load_signals_csv(a.signals)
     want = (a.mt5_name or a.symbol).strip().lower()
     sigs = [s for s in sigs if str(s.get("symbol", "")).strip().lower() == want]
