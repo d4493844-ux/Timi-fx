@@ -184,6 +184,23 @@ class TestGuards(unittest.TestCase):
         self.assertEqual(r["n"] + r["skipped"], 3)
         self.assertGreaterEqual(r["skipped"], 2)
 
+    def test_a_setup_worse_than_random_is_reported_as_such(self):
+        """The live Boom 500 run hit this: markout negative at all 20 horizons, and the
+        verdict said UNDERPOWERED because the check only looked at the winning tail."""
+        d, sigs = drifted(seed=8, drift=0.5)
+        for s_ in sigs:                      # invert every signal: deliberately wrong way
+            s_["side"] = -1.0
+        r = dp.analyse(d, sigs, 20, n_boot=300, cost_bps=2.0)
+        v = dp.verdict(r, control=False)
+        self.assertIn("WORSE THAN RANDOM", v)
+        self.assertTrue(r.get("worse_than_random"))
+        self.assertGreaterEqual(r["n_negative"], 16)
+
+    def test_a_flat_setup_is_not_called_worse_than_random(self):
+        d = bars(4000, seed=5)
+        r = dp.analyse(d, plain_signals(d), 20, n_boot=300, cost_bps=2.0)
+        self.assertNotIn("WORSE THAN RANDOM", dp.verdict(r, control=False))
+
     def test_underpowered_is_not_reported_as_a_null(self):
         """A floor wider than the cost is missing evidence, not a finding.
 

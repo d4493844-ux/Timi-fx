@@ -275,6 +275,13 @@ def analyse(d: Dict, sigs: List[Dict], horizon: int = 60, n_boot: int = BOOTSTRA
         # driftless path pass at one seed in three.
         "placebo_max_p95": float(np.nanquantile(np.nanmax(pl, axis=1), 0.95))
         if len(pl) else None,
+        # The other tail. A setup can fail by being WORSE than random, which is a finding
+        # in its own right and the first version of this file could not see it at all:
+        # it compared the floor against a positive edge only.
+        "placebo_min_p05": float(np.nanquantile(np.nanmin(pl, axis=1), 0.05))
+        if len(pl) else None,
+        "placebo_sd": np.nanstd(pl, axis=0, ddof=1) if len(pl) else None,
+        "n_negative": int(np.sum(np.nanmean(excess, axis=0) < 0)),
         "peak_bar": peak,
         "peak_value": float(mk["mean"][peak - 1]) if peak else None,
         "peak_lo": float(mk["lo"][peak - 1]) if peak and mk["enough"] else None,
@@ -311,6 +318,27 @@ def verdict(r: Dict, control: bool) -> str:
     # the spread is the data-ceiling mistake this whole project exists to avoid.
     floor = r.get("placebo_max_p95")
     cost_atr = r.get("cost_atr")
+
+    # Check the losing side FIRST. A sample too small to confirm an edge can still be
+    # large enough to show the setup is worse than random, and that is actionable: it
+    # says the entry is pointing the wrong way, not that the question is open.
+    worst = r.get("placebo_min_p05")
+    sd = r.get("placebo_sd")
+    H = r.get("horizon", 0)
+    if worst is not None and sd is not None and H:
+        mean_ex = r["markout"]["mean"]
+        end = int(np.nanargmin(mean_ex)) if np.any(np.isfinite(mean_ex)) else None
+        if end is not None and np.isfinite(sd[end]) and sd[end] > 0:
+            z = float(mean_ex[end] / sd[end])
+            neg = r.get("n_negative", 0)
+            if mean_ex[end] < worst and neg >= 0.8 * H:
+                r["worse_than_random"] = True
+                return (f"WORSE THAN RANDOM. The markout is negative at {neg} of {H} "
+                        f"horizons and reaches {mean_ex[end]:+.3f} ATR at bar {end+1}, "
+                        f"{abs(z):.1f} standard errors below random entries with the same "
+                        f"long/short mix. The entry is not merely failing to predict - it "
+                        f"is pointing the wrong way, and holding longer makes it worse.")
+
     if floor is not None and cost_atr and floor > cost_atr:
         return (f"UNDERPOWERED: {r['n']} signals give a floor of {floor:.2f} ATR, but the "
                 f"round trip costs only {cost_atr:.2f} ATR. This sample could not see an "
@@ -368,7 +396,8 @@ def format_report(r: Dict, label: str, control: bool = False) -> str:
       "on this same path, per horizon. The verdict uses a stricter figure: the 95th",
       f"percentile of the BEST horizon a random set reaches ({r.get('placebo_max_p95', float('nan')):.3f}),",
       "because the peak bar above was chosen by looking at the data.",
-      "E-ratio 1.00 means waiting buys as much adverse as favourable movement.", ""]
+      "E-ratio 1.00 means waiting buys as much adverse as favourable movement;",
+      "below 1.00 means adverse excursion exceeds favourable at that horizon.", ""]
     return "\n".join(L)
 
 
