@@ -17,6 +17,7 @@
 //   GET  /timi-analysis?symbol=BOOM500&granularity=60&horizon=10&spread=2
 // ─────────────────────────────────────────────────────────────────────────────
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { feedLine } from "./risk_engine.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY  = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -627,11 +628,11 @@ Deno.serve(async (req) => {
         .order("created_at", { ascending: true }).limit(10);
       if (error) return new Response(`ERR ${error.message}\n`, { status: 500, headers: TEXT });
 
-      // id|symbol|side|sl_pct|tp_pct|hold_mins|confidence - one per line, nothing else.
-      const lines = (data ?? []).map((r: any) =>
-        [r.id, r.symbol, String(r.action).toUpperCase(),
-         Number(r.sl_pct ?? 0), Number(r.tp_pct ?? 0),
-         Number(r.optimal_hold_mins ?? 0), Number(r.confidence ?? 0)].join("|"));
+      // id|symbol|side|sl_pct|tp_pct|hold_mins|confidence then the exit plan:
+      // be_r|trail_r|trail_gap_r|max_mins|risk_mult|class
+      // v15 does StringSplit(...) < 7 and ignores anything past index 6, so the live
+      // EA keeps working unchanged while a newer one reads the exit fields.
+      const lines = (data ?? []).map((r: any) => feedLine(r));
       return new Response(lines.length ? lines.join("\n") + "\n" : "",
                           { status: 200, headers: TEXT });
     }

@@ -5939,18 +5939,18 @@ async function handleRequest(req: Request): Promise<Response> {
       "cryLINKUSD":"LINKUSD","cryTRXUSD":"TRXUSD",
       "BOOM1000":"Boom 1000 Index","CRASH1000":"Crash 1000 Index","JD100":"Jump 100 Index",
     };
-    // Capital gate — how many rows are ACTUALLY still pending right now
-    // (status-filtered; a closed/expired row isn't consuming margin), AND
-    // created within the last 2 hours — a stale pending row from when the
-    // EA was offline shouldn't permanently jam the gate.
+    // Capital gate — status='pending' and not yet expired, matching the feed.
     let _dailyPendingTotal = 0;
     try {
+      // Same fix as the intraday engine: expires_at, not a fixed age window.
+      const _dailyNowIso = new Date().toISOString();
       const { data: _dailyPendingRows } = await sb.from("mt5_signals")
-        .select("symbol, created_at").eq("status", "pending");
-      _dailyPendingTotal = (_dailyPendingRows || []).filter((r: any) => {
-        const ageMinutes = (Date.now() - new Date(r.created_at).getTime()) / 60000;
-        return ageMinutes < 120;
-      }).length;
+        .select("symbol, created_at").eq("status", "pending").gt("expires_at", _dailyNowIso);
+      _dailyPendingTotal = (_dailyPendingRows || []).length;
+      try {
+        await sb.from("mt5_signals").update({ status: "expired" })
+          .eq("status", "pending").lte("expires_at", _dailyNowIso);
+      } catch (ex) { console.log(`⚠️  daily_run expired-signal sweep failed: ${ex}`); }
     } catch (ex) { console.log(`⚠️  daily_run MT5 pending-count lookup failed: ${ex}`); }
     // Dedup — status-AGNOSTIC and time-windowed (was a plain Set keyed only
     // on status='pending' with no age check at all). The MT5 EA can flip a
@@ -7559,17 +7559,22 @@ async function handleRequest(req: Request): Promise<Response> {
     let _pendingBySymbol: Record<string, string> = {};
     let _pendingTotal = 0;
     try {
-      // Capital gate — how many rows are ACTUALLY still pending right now
-      // (a row the EA has already closed/expired genuinely isn't consuming
-      // margin anymore, so this stays status-filtered), AND created within
-      // the last 2 hours — a stale pending row from when the EA was
-      // offline shouldn't permanently jam the gate.
+      // Capital gate — count exactly what the EA can still act on, which is what
+      // the feed serves: status='pending' AND not yet expired. The old 120-minute
+      // age window was wrong in both directions: a 5-minute signal held a slot for
+      // two hours after it had already expired (this is what jammed the gate at
+      // 6/6), and a signal with a longer hold stopped being counted while it was
+      // still live. expires_at is the row's own answer to "is this still actionable",
+      // so use it and let the gate agree with the feed.
+      const _nowIsoGate = new Date().toISOString();
       const { data: _pendingRows } = await supabase.from("mt5_signals")
-        .select("symbol, created_at").eq("status", "pending");
-      _pendingTotal = (_pendingRows || []).filter((r: any) => {
-        const ageMinutes = (Date.now() - new Date(r.created_at).getTime()) / 60000;
-        return ageMinutes < 120;
-      }).length;
+        .select("symbol, created_at").eq("status", "pending").gt("expires_at", _nowIsoGate);
+      _pendingTotal = (_pendingRows || []).length;
+      // Retire what the feed will never serve again, so the table says what is true.
+      try {
+        await supabase.from("mt5_signals").update({ status: "expired" })
+          .eq("status", "pending").lte("expires_at", _nowIsoGate);
+      } catch (ex) { console.log(`⚠️  expired-signal sweep failed: ${ex}`); }
     } catch (ex) { console.log(`⚠️  MT5 pending-count lookup failed: ${ex}`); }
     try {
       // Dedup — deliberately status-AGNOSTIC. The MT5 EA (outside this repo)
