@@ -184,6 +184,27 @@ class TestGuards(unittest.TestCase):
         self.assertEqual(r["n"] + r["skipped"], 3)
         self.assertGreaterEqual(r["skipped"], 2)
 
+    def test_underpowered_is_not_reported_as_a_null(self):
+        """A floor wider than the cost is missing evidence, not a finding.
+
+        The live Boom 500 run hit this: 58 signals gave a 3.1 ATR floor against a 0.76
+        ATR cost, and the verdict read "NO MEASURABLE DRIFT" as though that settled it.
+        """
+        d = bars(4000, seed=5)
+        sigs = plain_signals(d, every=400, side=1.0)     # deliberately few
+        r = dp.analyse(d, sigs, 30, n_boot=200, cost_bps=2.0)
+        if r["placebo_max_p95"] and r["cost_atr"] and r["placebo_max_p95"] > r["cost_atr"]:
+            v = dp.verdict(r, control=False)
+            self.assertIn("UNDERPOWERED", v)
+            self.assertNotIn("NO MEASURABLE DRIFT", v)
+
+    def test_candle_coverage_is_reported(self):
+        d, sigs = drifted(seed=4)
+        r = dp.analyse(d, sigs, 20, n_boot=100, cost_bps=2.0)
+        self.assertEqual(r["candles"]["bars"], len(d["epoch"]))
+        self.assertIn("candles:", dp.format_report(r, "X"))
+        self.assertGreater(r["cost_atr"], 0)
+
     def test_no_usable_signals_is_reported(self):
         d = bars(300, seed=1)
         r = dp.analyse(d, [{"epoch": d["epoch"][0] - 1e6, "side": 1.0, "symbol": "X"}], 10)

@@ -233,7 +233,7 @@ def decay_fit(ic: Optional[np.ndarray]) -> Optional[Dict]:
 
 
 def analyse(d: Dict, sigs: List[Dict], horizon: int = 60, n_boot: int = BOOTSTRAPS,
-            benchmark: bool = True) -> Dict:
+            benchmark: bool = True, cost_bps: float = 0.0) -> Dict:
     p = paths(d, sigs, horizon)
     if p["n"] == 0:
         return {"n": 0, "skipped": p["skipped"]}
@@ -251,8 +251,19 @@ def analyse(d: Dict, sigs: List[Dict], horizon: int = 60, n_boot: int = BOOTSTRA
     finite = np.isfinite(mk["mean"])
     peak = int(np.nanargmax(mk["mean"])) + 1 if finite.any() else None
     e_peak = int(np.nanargmax(er)) + 1 if np.isfinite(er).any() else None
+    ep = np.asarray(d["epoch"], dtype=float)
+    atr_med = float(np.median(plan.seasonal_atr(
+        ep, np.asarray(d["high"], float), np.asarray(d["low"], float),
+        np.asarray(d["close"], float))))
+    px = float(np.median(np.asarray(d["close"], float)))
+    cost_atr = (px * cost_bps / 1e4) / atr_med if (cost_bps > 0 and atr_med > 0) else None
+    from datetime import datetime, timezone
+    iso = lambda e: datetime.fromtimestamp(e, tz=timezone.utc).strftime("%Y-%m-%d")
     return {
         "n": p["n"], "skipped": p["skipped"], "horizon": horizon,
+        "cost_atr": cost_atr,
+        "candles": {"bars": len(ep), "first": iso(ep[0]), "last": iso(ep[-1]),
+                    "days": (ep[-1] - ep[0]) / 86400.0},
         "long_share": longs, "benchmark": bench,
         "raw_mean": np.nanmean(raw, axis=0),
         "markout": mk, "edge_ratio": er, "ic": ic, "decay": decay_fit(ic),
@@ -295,10 +306,21 @@ def verdict(r: Dict, control: bool) -> str:
     if lo is None:
         return (f"Peak markout {pk:+.3f} ATR at bar {r['peak_bar']}, but too few signals "
                 f"for a band. This is missing evidence, not a negative result.")
+    # A floor wider than the thing being measured is missing evidence, not a null.
+    # Saying "no drift" when the sample could not have seen drift four times the size of
+    # the spread is the data-ceiling mistake this whole project exists to avoid.
+    floor = r.get("placebo_max_p95")
+    cost_atr = r.get("cost_atr")
+    if floor is not None and cost_atr and floor > cost_atr:
+        return (f"UNDERPOWERED: {r['n']} signals give a floor of {floor:.2f} ATR, but the "
+                f"round trip costs only {cost_atr:.2f} ATR. This sample could not see an "
+                f"edge {floor/cost_atr:.0f}x larger than the cost, so it says nothing "
+                f"either way. Get more signals inside the candle range, or use a coarser "
+                f"granularity to reach further back.")
     if lo <= 0:
         return (f"NO MEASURABLE DRIFT after entry. Peak markout {pk:+.3f} ATR at bar "
-                f"{r['peak_bar']}, lower bound {lo:+.3f}. There is nothing for a decay "
-                f"exit to detect; any exit here only reshapes losses.")
+                f"{r['peak_bar']}, lower bound {lo:+.3f}, against a floor of "
+                f"{floor:.2f} ATR. Nothing here for a decay exit to detect.")
     one_sided = ""
     if r.get("long_share") is not None and not 0.25 <= r["long_share"] <= 0.75:
         side = "long" if r["long_share"] > 0.5 else "short"
@@ -313,8 +335,14 @@ def verdict(r: Dict, control: bool) -> str:
 def format_report(r: Dict, label: str, control: bool = False) -> str:
     if r.get("n", 0) == 0:
         return f"\n{label}: {verdict(r, control)}\n"
-    L = [f"\n{label}  ·  {r['n']} signals measured, {r['skipped']} outside the candle range",
-         ""]
+    L = [f"\n{label}  ·  {r['n']} signals measured, {r['skipped']} outside the candle range"]
+    if r.get("candles"):
+        c = r["candles"]
+        L.append(f"candles: {c['bars']:,} bars, {c['first']} to {c['last']} "
+                 f"({c['days']:.0f} days)")
+    if r.get("cost_atr"):
+        L.append(f"round trip costs {r['cost_atr']:.2f} ATR at the assumed spread")
+    L.append("")
     L.append(f"{r['long_share']*100:.0f}% long, {(1-r['long_share'])*100:.0f}% short"
              f"  ·  markout is excess over the instrument's own move\n")
     L.append(f"{'bar':>4} {'raw':>8} {'excess':>9} {'rnd p95':>9} {'E-ratio':>9} {'IC':>8}")
@@ -352,6 +380,13 @@ def main(argv=None) -> None:
     ap.add_argument("--mt5-name", help="symbol string as it appears in the signals file")
     ap.add_argument("--horizon", type=int, default=60, help="bars after entry to follow")
     ap.add_argument("--pages", type=int, default=60)
+    ap.add_argument("--gran", type=int, default=60,
+                    help="bar size in seconds. Deriv serves a fixed BAR COUNT, so 300 "
+                         "reaches five times further back than 60 at the cost of "
+                         "resolution. Use it when most signals fall outside the range.")
+    ap.add_argument("--cost-bps", type=float, default=2.0,
+                    help="round trip in bps, used only to judge whether the floor is "
+                         "small enough to matter")
     ap.add_argument("--boot", type=int, default=BOOTSTRAPS)
     ap.add_argument("--control", action="store_true",
                     help="this symbol has no drift by construction; check the pipeline")
@@ -363,10 +398,14 @@ def main(argv=None) -> None:
     sigs = [s for s in sigs if str(s.get("symbol", "")).strip().lower() == want]
     if not sigs:
         raise SystemExit(f"no signals for {want!r} in {a.signals}")
-    d, note = sb.minute_candles(a.symbol, a.pages)
-    if note:
-        print(note)
-    r = analyse(d, sigs, a.horizon, a.boot)
+    if a.gran == 60:
+        d, note = sb.minute_candles(a.symbol, a.pages)
+        if note:
+            print(note)
+    else:
+        from analysis_checker import walk_forward as wf
+        d = wf.load_bars(a.symbol, a.gran, a.pages)
+    r = analyse(d, sigs, a.horizon, a.boot, cost_bps=a.cost_bps)
     print(format_report(r, f"{a.symbol} decay profile", a.control))
 
 
