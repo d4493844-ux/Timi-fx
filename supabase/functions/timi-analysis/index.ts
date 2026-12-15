@@ -513,10 +513,27 @@ function buildPlan(d: Bars, now: number, side: number, atr: number, spread: numb
 // walks with these very detectors: 1320 FVG triggers are 159 independent trades, 169 BOS
 // triggers are 103. The same rule has to apply to the random baseline or the comparison
 // breaks, which is why the dedupe lives in here rather than at the call sites.
+// Fill order inside one bar is a GUESS, and the guess decides the answer. Rulyfi ran
+// 48.8 million stop/target pairs on hourly crypto: switching the assumption from
+// target-first to stop-first turned 82.5% of profitable configurations unprofitable.
+// Carver's scalper went from Sharpe +8 to -9 on the same ambiguity, and to -120 once
+// stops filled at the next price rather than at the stop.
+//
+//   stop_first   - pessimistic. What this simulator always did.
+//   target_first - optimistic. The difference between the two is the size of the guess.
+//   stop_gap     - the stop fills at the NEXT bar's open, not at the stop price. This
+//                  is not pessimism, it is what actually happens when a Boom spike
+//                  gaps through a short's stop, and it is the only mode that measures
+//                  the gap instead of assuming it away.
+type FillMode = "stop_first" | "target_first" | "stop_gap";
+
 function simulatePlan(d: Bars, signals: [number, number][], stopD: number, t1D: number,
-                      timeBars: number, spread: number, atr: number[]) {
+                      timeBars: number, spread: number, atr: number[],
+                      mode: FillMode = "stop_first") {
   const rs: number[] = [];
   let stops = 0, targets = 0, times = 0, overlapped = 0;
+  let ambiguous = 0;                 // bars where BOTH barriers were inside the range
+  const gaps: number[] = [];         // slippage past the stop, in R, when it gapped
   const ordered = [...signals].sort((a, b) => a[0] - b[0]);
   let freeAt = -1;
   for (const [i, side] of ordered) {
@@ -533,15 +550,34 @@ function simulatePlan(d: Bars, signals: [number, number][], stopD: number, t1D: 
     for (let j = e; j <= last; j++) {
       const hitS = side > 0 ? d.low[j] <= stop : d.high[j] >= stop;
       const hitT = side > 0 ? d.high[j] >= t1  : d.low[j]  <= t1;
-      if (hitS) { r = side * (stop - side * spread / 2 - fill) / risk; exit = j; why = "stop";   break; }
-      if (hitT) { r = side * (t1   - side * spread / 2 - fill) / risk; exit = j; why = "target"; break; }
+      if (hitS && hitT) ambiguous++;
+      // Which one is tried first is the whole question. Under target_first a bar that
+      // touched both is booked as a win; under the other two it is booked as a loss.
+      const stopWins = (mode !== "target_first") || !hitT;
+      if (hitS && stopWins) {
+        let px = stop;
+        if (mode === "stop_gap") {
+          // Fill at the next bar's open. On a spike that is far past the stop, which is
+          // exactly the number position sizing on the exposed side needs.
+          const nx = j + 1 < d.open.length ? d.open[j + 1] : d.close[j];
+          if (side > 0 ? nx < stop : nx > stop) {
+            gaps.push(Math.abs(nx - stop) / risk);
+            px = nx;
+          }
+        }
+        r = side * (px - side * spread / 2 - fill) / risk; exit = j; why = "stop"; break;
+      }
+      if (hitT) { r = side * (t1 - side * spread / 2 - fill) / risk; exit = j; why = "target"; break; }
     }
     if (why === "time") r = side * (d.close[last] - side * spread / 2 - fill) / risk;
     if (why === "stop") stops++; else if (why === "target") targets++; else times++;
     rs.push(r);
     freeAt = exit + 1;
   }
-  const base = { n: rs.length, triggers: ordered.length, overlapped };
+  const gapMean = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : null;
+  const gapMax  = gaps.length ? Math.max(...gaps) : null;
+  const base = { n: rs.length, triggers: ordered.length, overlapped, ambiguous,
+                 mode, gapped: gaps.length, gapMeanR: gapMean, gapMaxR: gapMax };
   if (rs.length < 10) return { ...base, enough: false };
   const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
   const varc = rs.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rs.length - 1);
@@ -723,7 +759,15 @@ Deno.serve(async (req) => {
         const sig = byKind[trigger.setup] ?? [];
         const same = sig.filter(([, dir]) => dir === trigger.side);
         const hist = simulatePlan(d, same, pl.stopATR, pl.stopATR * pl.R,
-                                  pl.timeBars, spreadPx, atrArr);
+                                  pl.timeBars, spreadPx, atrArr, "stop_first");
+        // The same plan under the other two fill assumptions. These are not extra tests
+        // of a hypothesis - they are the same test with the arbitrary part varied, so
+        // they cost nothing against the multiple-testing budget. What they buy is
+        // knowing how much of the result is the assumption rather than the setup.
+        const histOpt = simulatePlan(d, same, pl.stopATR, pl.stopATR * pl.R,
+                                     pl.timeBars, spreadPx, atrArr, "target_first");
+        const histGap = simulatePlan(d, same, pl.stopATR, pl.stopATR * pl.R,
+                                     pl.timeBars, spreadPx, atrArr, "stop_gap");
         // And the same plan entered at random, which is the comparison that matters.
         let seed = 7;
         const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
@@ -731,7 +775,12 @@ Deno.serve(async (req) => {
         for (let t = 0; t < 800; t++)
           picks.push([Math.floor(rnd() * (d.close.length - pl.timeBars - 3)) + 2, trigger.side]);
         const nullRun = simulatePlan(d, picks, pl.stopATR, pl.stopATR * pl.R,
-                                     pl.timeBars, spreadPx, atrArr);
+                                     pl.timeBars, spreadPx, atrArr, "stop_first");
+        // The gap run needs its own baseline: random entries gap through their stops too,
+        // and on a spike instrument they gap by a similar amount, so the comparison has
+        // to be gap-against-gap or the setup is charged for the instrument's structure.
+        const nullGap = simulatePlan(d, picks, pl.stopATR, pl.stopATR * pl.R,
+                                     pl.timeBars, spreadPx, atrArr, "stop_gap");
 
         const base = nullRun.enough ? nullRun.win : pl.breakeven;
         const p = hist.enough ? shrink(hist.win, hist.n, base) : base;
@@ -745,6 +794,19 @@ Deno.serve(async (req) => {
         const floorR = seEdge ? SINGLE_TEST_Z * seEdge : null;
         const absR   = hist.enough ? hist.avgR : null;   // after cost, the money number
 
+        // Fill-assumption sensitivity. A plan that is only profitable under one reading
+        // of an ambiguous bar is not a plan, it is an artefact of the reading.
+        const fillSpread = (hist.enough && histOpt.enough)
+          ? histOpt.avgR - hist.avgR : null;
+        const edgeGap = (histGap.enough && nullGap.enough)
+          ? histGap.avgR - nullGap.avgR : null;
+        const survivesFill = (hist.enough && histOpt.enough && histGap.enough &&
+                              nullRun.enough && nullGap.enough)
+          ? ((hist.avgR  - nullRun.avgR) > 0 &&
+             (histOpt.avgR - nullRun.avgR) > 0 &&
+             (edgeGap !== null && edgeGap > 0))
+          : null;
+
         planOut = {
           ...pl,
           measured: hist, random: nullRun,
@@ -753,7 +815,20 @@ Deno.serve(async (req) => {
           random_R: nullRun.enough ? nullRun.avgR : null,
           edge_R: edgeR, edge_t: edgeT, floor_R: floorR,
           absolute_R: absR,
-          grade: gradePlan(edgeR, edgeT, hist.enough ? hist.n : 0, absR),
+          // Fill-order diagnostics. ambiguous counts bars where stop and target were
+          // both inside the range; gap_* measure how far past the stop price the next
+          // bar actually opened, which is the spike slippage, in R.
+          fill_ambiguous: hist.enough ? hist.ambiguous : null,
+          fill_spread_R: fillSpread,
+          gap_R: histGap.enough ? histGap.avgR : null,
+          gap_edge_R: edgeGap,
+          gapped_trades: histGap.gapped,
+          gap_mean_R: histGap.gapMeanR,
+          gap_max_R: histGap.gapMaxR,
+          survives_fill_assumption: survivesFill,
+          grade: survivesFill === false
+            ? "C"
+            : gradePlan(edgeR, edgeT, hist.enough ? hist.n : 0, absR),
           verdict: !hist.enough
             ? `Only ${hist.n} independent cases of this setup (${hist.overlapped} more overlapped an open trade and were skipped). Too few to judge the plan.`
             : !both
