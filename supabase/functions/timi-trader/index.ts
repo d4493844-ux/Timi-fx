@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { authorise, type Authorisation } from "../_shared/bayes_size.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -2754,6 +2755,81 @@ function monteCarloStake(
   );
 
   return { stake: finalStake, riskOfRuin, expectedGrowth, recommendation };
+}
+
+// Round-trip spread as a fraction of price, per instrument. Boom 500's figure is
+// measured (1.26 points at ~6500); the rest are estimates. Only the ratio spread/stop
+// matters, so an estimate wrong by a factor of two moves cost_r by the same factor.
+const SPREAD_PCT: Record<string, number> = {
+  BOOM500: 0.000194, BOOM1000: 0.000194, BOOM300N: 0.000194,
+  CRASH500: 0.000194, CRASH1000: 0.000194, CRASH300N: 0.000194,
+  frxEURUSD: 0.000010, frxUSDJPY: 0.000013, frxGBPUSD: 0.000015,
+  frxXAUUSD: 0.000130,
+};
+const SPREAD_PCT_DEFAULT = 0.000200;
+
+// The authorisation threshold: two spreads over the stop distance. Not zero - an
+// expectancy above zero but below the round trip is a forecast that cannot be banked.
+function costInR(derivSymbol: string, slPct: number): number {
+  const sp = SPREAD_PCT[derivSymbol] ?? SPREAD_PCT_DEFAULT;
+  if (!(slPct > 0)) return 0.25;                 // unknown stop: assume it is expensive
+  return (2 * sp) / slPct;
+}
+
+// Trade authorisation for one symbol and ONE SIDE.
+//
+// Keyed per side on purpose: on a spike instrument the two sides are not mirror images
+// - one is gapped into profit and the other gapped through its stop - so pooling them
+// averages away the only thing that tells them apart. getRecentPerformance below pools
+// everything, which is right for a global growth estimate and wrong for this.
+//
+// mt5_fills first, because result_r there is realised R measured by the exit manager
+// against the position's own initial stop. trades.pnl/stake is only a proxy for R and
+// covers the Deriv API path, not MT5, so it is the fallback.
+async function authoriseSignal(
+  supabase: any, derivSymbol: string, mt5Symbol: string, action: string, slPct: number,
+): Promise<{ auth: Authorisation; costR: number; src: string } | null> {
+  const costR = costInR(derivSymbol, slPct);
+  try {
+    const obs: number[] = [];
+    let src = "none";
+    const { data: fills } = await supabase
+      .from("mt5_fills")
+      .select("result_r")
+      .eq("symbol", mt5Symbol)
+      .eq("side", action.toUpperCase())
+      .not("result_r", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(200);
+    for (const f of (fills || [])) {
+      const r = Number(f.result_r);
+      if (isFinite(r)) obs.push(r);
+    }
+    if (obs.length > 0) src = `mt5_fills(${obs.length})`;
+    else {
+      const { data } = await supabase
+        .from("trades")
+        .select("pnl, stake")
+        .eq("symbol", derivSymbol)
+        .eq("type", action)
+        .in("result", ["win", "loss"])
+        .order("created_at", { ascending: false })
+        .limit(100);
+      for (const t of (data || [])) {
+        const stake = Number(t.stake), pnl = Number(t.pnl);
+        if (isFinite(stake) && stake > 0 && isFinite(pnl)) obs.push(pnl / stake);
+      }
+      if (obs.length > 0) src = `trades(${obs.length})`;
+    }
+    // Prior centred at zero: nothing measured on this system has justified assuming a
+    // setup works before its own trades say so. s0 = 0.25R is wide enough that ~30
+    // trades dominate it and narrow enough that one lucky trade does not.
+    const auth = authorise(0.0, 0.25, obs, 1.0, costR, 1.0);
+    return { auth, costR, src };
+  } catch (ex) {
+    console.log(`⚠️  authorisation lookup failed (${derivSymbol} ${action}): ${ex}`);
+    return null;
+  }
 }
 
 // Get recent win rate and avg payout from trades table
@@ -7721,10 +7797,43 @@ async function handleRequest(req: Request): Promise<Response> {
       const _nowIso = new Date().toISOString();
       const _expiresAt = new Date(Date.now() + _holdMins * 60 * 1000).toISOString();
       try {
+        // Authorise before writing. Forecasting and authorisation are separate
+        // questions: the engine above decided WHAT, this decides WHETHER and HOW BIG,
+        // and it answers against cost rather than against zero.
+        const _authz = await authoriseSignal(supabase, _cand.symbol, _mt5Sym,
+                                             _cand.action, _candFpt.slPct);
+        // OBSERVE-ONLY until there are fills to learn from. With an empty history the
+        // posterior sits on the prior and abstains - which would stop the system
+        // trading because nothing has been measured, not because something has. Turn
+        // bot_config.authorise_enforce on once mt5_fills holds ~30 trades per side.
+        const _authEnforce = cfg.authorise_enforce === true;
+        if (_authz) {
+          console.log(`⚖️  ${_mt5Sym} ${_cand.action}: ${_authz.auth.reason} ` +
+                      `[${_authz.src}] (cost ${_authz.costR.toFixed(3)}R, posterior ` +
+                      `${_authz.auth.post.mean >= 0 ? "+" : ""}${_authz.auth.post.mean.toFixed(3)}` +
+                      `±${_authz.auth.post.sd.toFixed(3)}R)` +
+                      (_authEnforce ? "" : " [observe only]"));
+          scanLog.push(`${_cand.symbol}: ${_authz.auth.reason}` +
+                       (_authEnforce ? "" : " [observe only]"));
+        }
+        if (_authEnforce && _authz && _authz.auth.size <= 0) {
+          await supabase.from("mt5_signals").insert({
+            symbol: _mt5Sym, action: _cand.action, confidence: _cand.confidence,
+            status: "unauthorized",
+            sl_pct: _candFpt.slPct, tp_pct: _candFpt.tpPct, optimal_hold_mins: _holdMins,
+            expires_at: _expiresAt, risk_mult: 0, p_edge: _authz.auth.p,
+          });
+          console.log(`🚫 ${_mt5Sym} ${_cand.action} not authorised — not sent to EA`);
+          continue;
+        }
         const { error: _e } = await supabase.from("mt5_signals").insert({
           symbol: _mt5Sym, action: _cand.action, confidence: _cand.confidence, status: "pending",
           sl_pct: _candFpt.slPct, tp_pct: _candFpt.tpPct, optimal_hold_mins: _holdMins,
           expires_at: _expiresAt,
+          // Served to the EA as a size only when enforcing; otherwise a 0.18x evidence
+          // cap on an empty history would shrink every trade for no measured reason.
+          risk_mult: (_authEnforce && _authz) ? _authz.auth.size : null,
+          p_edge:    _authz ? _authz.auth.p : null,
         });
         if (_e) console.log(`⚠️  MT5 signal write error (${_mt5Sym}): ${_e.message}`);
         else {

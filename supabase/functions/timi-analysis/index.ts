@@ -639,13 +639,53 @@ Deno.serve(async (req) => {
     // with the service key so the EA needs no anon key and mt5_signals needs no RLS
     // opening. Plain text out, because MQL5 has no JSON parser worth the risk.
     const action = String(pick("action", "")).trim();
-    if (action === "signals" || action === "consume") {
+    if (action === "signals" || action === "consume" || action === "fill") {
       const key = req.headers.get("x-timi-key") ?? String(pick("key", ""));
       const want = Deno.env.get("TIMI_TRADE_KEY") ?? "";
       if (!want || key !== want)
         return new Response("ERR unauthorized\n", { status: 401, headers: TEXT });
 
       const sbx = createClient(SUPABASE_URL, SERVICE_KEY);
+
+      // ── fills reported back by TIMI_ExitManager ─────────────────────────────────
+      // Until this existed nothing the EA did ever returned to the system: fills lived
+      // in a CSV on the VPS, so no component could learn from live results and the
+      // expectancy posterior had no trades to update on. result_r is the number that
+      // matters - realised R per trade, which is what authorisation is a belief about.
+      if (action === "fill") {
+        const posId = String(pick("position_id", "")).trim();
+        if (!posId) return new Response("ERR missing position_id\n",
+                                        { status: 400, headers: TEXT });
+        const num = (k: string) => {
+          const v = pick(k, "");
+          const n = Number(v);
+          return (v === "" || !isFinite(n)) ? null : n;
+        };
+        const row = {
+          position_id:  posId,
+          symbol:       String(pick("symbol", "")).trim(),
+          side:         String(pick("side", "")).trim().toUpperCase(),
+          klass:        String(pick("klass", "")).trim() || null,
+          phase2:       String(pick("phase2", "")).trim() === "1",
+          reason:       String(pick("reason", "")).trim() || null,
+          entry_price:  num("entry"),
+          exit_price:   num("exit_price"),
+          r_price:      num("r_price"),
+          result_r:     num("result_r"),
+          best_r:       num("best_r"),
+          profit:       num("profit"),
+          minutes_open: num("minutes_open"),
+        };
+        if (!row.symbol || (row.side !== "BUY" && row.side !== "SELL"))
+          return new Response("ERR symbol and side required\n",
+                              { status: 400, headers: TEXT });
+        // Idempotent on position_id: the EA retries a failed send, and one position
+        // closing twice in the table would double-count in the posterior.
+        const { error } = await sbx.from("mt5_fills")
+          .upsert(row, { onConflict: "position_id" });
+        return new Response(error ? `ERR ${error.message}\n` : "OK\n",
+                            { status: error ? 500 : 200, headers: TEXT });
+      }
 
       if (action === "consume") {
         const id = String(pick("id", "")).trim();
@@ -659,7 +699,7 @@ Deno.serve(async (req) => {
       // Pending, unexpired, oldest first. expires_at is ISO UTC, so no clock ambiguity.
       const nowIso = new Date().toISOString();
       const { data, error } = await sbx.from("mt5_signals")
-        .select("id,symbol,action,sl_pct,tp_pct,optimal_hold_mins,expires_at,confidence")
+        .select("id,symbol,action,sl_pct,tp_pct,optimal_hold_mins,expires_at,confidence,risk_mult")
         .eq("status", "pending").gt("expires_at", nowIso)
         .order("created_at", { ascending: true }).limit(10);
       if (error) return new Response(`ERR ${error.message}\n`, { status: 500, headers: TEXT });

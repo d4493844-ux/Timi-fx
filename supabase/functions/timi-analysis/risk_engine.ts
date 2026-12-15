@@ -160,14 +160,32 @@ export function exitPlan(
 export function feedLine(r: {
   id: string; symbol: string; action: string;
   sl_pct?: number; tp_pct?: number; optimal_hold_mins?: number; confidence?: number;
+  risk_mult?: number | string | null;
 }): string {
   const side = String(r.action).toUpperCase() === "BUY" ? +1 : -1;
   const hold = Number(r.optimal_hold_mins ?? 0);
   const conf = Number(r.confidence ?? 0);
   const p = exitPlan(r.symbol, side, hold, conf);
+
+  // A stored risk_mult is the Bayesian authorisation from timi-trader, computed per
+  // symbol AND side against the round-trip cost. It REPLACES the heuristic rather than
+  // stacking with it: the posterior is formed from realised R, which already contains
+  // every gapped stop the exposed side has suffered, so applying the exposed-side cut
+  // on top would charge that risk twice. The exposed-side CLOCK still applies -
+  // max_mins bounds a loss the stop cannot, a different question from how big the edge
+  // is.
+  //
+  // Number(null) is 0 and Number(undefined) is NaN, so a plain conversion turns "no
+  // value stored" into "size zero" - which, with the EA treating zero as a decision to
+  // abstain, would silently stop the system trading. Check for absence before
+  // converting.
+  const raw = r.risk_mult;
+  const stored = (raw === null || raw === undefined || raw === "") ? NaN : Number(raw);
+  const rm = (isFinite(stored) && stored >= 0 && stored <= 1) ? stored : p.riskMult;
+
   return [
     r.id, r.symbol, String(r.action).toUpperCase(),
     Number(r.sl_pct ?? 0), Number(r.tp_pct ?? 0), hold, conf,
-    p.beR, p.trailR, p.trailGapR, p.maxMins, p.riskMult.toFixed(3), p.klass,
+    p.beR, p.trailR, p.trailGapR, p.maxMins, rm.toFixed(3), p.klass,
   ].join("|");
 }
