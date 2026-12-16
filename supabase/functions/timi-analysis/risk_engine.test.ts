@@ -43,6 +43,8 @@ ok("boom buy is the protected side", !boomBuy.exposed);
 ok("exposed side is clocked tighter than protected", boomSell.maxMins < boomBuy.maxMins,
    `${boomSell.maxMins} vs ${boomBuy.maxMins}`);
 ok("exposed side does not trail", boomSell.trailR === 0);
+ok("the exposed clock is longer than it was before this change",
+   boomSell.maxMins > 2.9, `maxMins=${boomSell.maxMins}`);
 ok("protected side trails", boomBuy.trailR > 0);
 ok("exposed side reaches breakeven sooner", boomSell.beR < boomBuy.beR);
 ok("exposed side is sized smaller", boomSell.riskMult < boomBuy.riskMult);
@@ -58,10 +60,14 @@ ok("crash mirrors boom exactly", crashBuy.maxMins === boomSell.maxMins &&
 near("exposed clock sits at the 30% budget",
      re.spikeProb(500, re.minutesForSpikeBudget(500, re.EXPOSED_SPIKE_BUDGET)),
      re.EXPOSED_SPIKE_BUDGET, 1e-9);
-ok("exposed clock never exceeds the signal's own hold",
-   re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins <= 1);
-ok("a 3min hold on the exposed side is already at the budget",
-   Math.abs(boomSell.maxMins - 3) < 0.15, `maxMins=${boomSell.maxMins}`);
+ok("the signal's own hold no longer shortens the exposed clock",
+   re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins > 1,
+   `a 1-min signal still gets ${re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins}min`);
+ok("the exposed clock equals the spike budget regardless of hold",
+   re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins ===
+   re.exitPlan("Boom 500 Index", -1, 60, 76).maxMins);
+ok("the exposed clock now allows the cushion to be reached",
+   boomSell.maxMins >= 4.5 && boomSell.maxMins <= 5.5, `maxMins=${boomSell.maxMins}`);
 ok("protected side overrides a too-short clock", boomBuy.maxMins >= 10,
    `maxMins=${boomBuy.maxMins}`);
 ok("boom 1000 is clocked looser than boom 500 on the exposed side",
