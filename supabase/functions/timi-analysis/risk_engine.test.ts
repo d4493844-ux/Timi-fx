@@ -43,8 +43,7 @@ ok("boom buy is the protected side", !boomBuy.exposed);
 ok("exposed side is clocked tighter than protected", boomSell.maxMins < boomBuy.maxMins,
    `${boomSell.maxMins} vs ${boomBuy.maxMins}`);
 ok("exposed side does not trail", boomSell.trailR === 0);
-ok("the exposed clock is longer than it was before this change",
-   boomSell.maxMins > 2.9, `maxMins=${boomSell.maxMins}`);
+
 ok("protected side trails", boomBuy.trailR > 0);
 ok("exposed side reaches breakeven sooner", boomSell.beR < boomBuy.beR);
 ok("exposed side is sized smaller", boomSell.riskMult < boomBuy.riskMult);
@@ -60,14 +59,14 @@ ok("crash mirrors boom exactly", crashBuy.maxMins === boomSell.maxMins &&
 near("exposed clock sits at the 30% budget",
      re.spikeProb(500, re.minutesForSpikeBudget(500, re.EXPOSED_SPIKE_BUDGET)),
      re.EXPOSED_SPIKE_BUDGET, 1e-9);
-ok("the signal's own hold no longer shortens the exposed clock",
-   re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins > 1,
-   `a 1-min signal still gets ${re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins}min`);
-ok("the exposed clock equals the spike budget regardless of hold",
-   re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins ===
-   re.exitPlan("Boom 500 Index", -1, 60, 76).maxMins);
-ok("the exposed clock now allows the cushion to be reached",
-   boomSell.maxMins >= 4.5 && boomSell.maxMins <= 5.5, `maxMins=${boomSell.maxMins}`);
+ok("a short signal horizon no longer shortens the exposed clock",
+   re.exitPlan("Boom 500 Index", -1, 1, 76).maxMins > 1);
+ok("forex still keeps its own horizon",
+   re.exitPlan("frxEURUSD", -1, 17, 76).maxMins === 17);
+ok("the exposed clock is one jump-interval",
+   Math.abs(boomSell.maxMins - 8.3) < 0.2, `maxMins=${boomSell.maxMins}`);
+ok("one jump-interval means a 63% chance of meeting a jump",
+   Math.abs(re.spikeProb(500, boomSell.maxMins) - (1 - Math.exp(-1))) < 0.01);
 ok("protected side overrides a too-short clock", boomBuy.maxMins >= 10,
    `maxMins=${boomBuy.maxMins}`);
 ok("boom 1000 is clocked looser than boom 500 on the exposed side",

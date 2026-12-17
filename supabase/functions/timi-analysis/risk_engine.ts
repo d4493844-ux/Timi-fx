@@ -92,14 +92,20 @@ export interface ExitPlan {
 // Budgets. The exposed side gets a small allowance because a spike there is a loss
 // larger than the stop; the protected side gets a large one because a spike there IS
 // the payout and a short clock guarantees you never collect it.
-// Raised from 0.30 to 0.45, which moves Boom 500's exposed clock from 2.9 to 5.0
-// minutes. 2.9 minutes was derived on the assumption that the stop gives no protection
-// at all - true at entry, and false once the trade has built a cushion. In practice it
-// closed every winner at a few dollars before the exit manager's hand-off could ever
-// happen, so the budget that was meant to bound a loss was instead capping every gain.
-// Five minutes is the window in which the cushion can be reached; the exit manager owns
-// the trade from there, and its own phase-1 cap is the backstop.
-export const EXPOSED_SPIKE_BUDGET = 0.45;
+// 0.632 is one jump-interval exactly: 1 - (1 - 1/500)^500 = 1 - 1/e. For Boom 500 that
+// is 8.3 minutes, and it is chosen for a reason rather than as a risk allowance.
+//
+// On a fairly priced instrument the drift collectable between two jumps is worth about
+// one average jump. So one jump-interval is precisely the window in which a target set
+// to one average jump can be reached - and the exit manager now sets exactly that
+// target, from jumps it has measured itself.
+//
+// The history matters here. 2.9 minutes (0.30) was profitable but forced $7 wins against
+// $34 losses, which needs an 83% win rate to break even. 4.9 minutes (0.45) was the worst
+// of both: too long to avoid the jumps, too short to reach any target, and it lost 12
+// trades out of 12. This value is longer than either, and it is only defensible BECAUSE
+// the target moved. Clock and target have to change together or not at all.
+export const EXPOSED_SPIKE_BUDGET = 0.632;
 export const PROTECTED_SPIKE_BUDGET = 0.70;
 
 export function exitPlan(
@@ -123,13 +129,10 @@ export function exitPlan(
     if (exposed) {
       // Selling Boom (or buying Crash) collects the grind and is short the spike. The
       // stop does not bound the loss here, so the clock has to.
-      // The budget, NOT min(hold, budget). optimal_hold_mins answers a different
-      // question - how long the signal's information is expected to last - and on the
-      // exposed side it was the binding constraint: a 3-minute hold capped the trade
-      // below the cushion no matter what the budget allowed, so raising the budget
-      // changed nothing at all. The clock here exists to bound unprotected spike
-      // exposure and to leave room to reach the cushion; the signal's own horizon does
-      // not get to shorten it. The exit manager's phase-1 cap is the second backstop.
+      // The budget binds, not optimal_hold_mins. On a spike instrument the signal's own
+      // horizon is arbitrary - it was 3 minutes - while the clock here has a specific
+      // job: give the measured target exactly one jump-interval to be reached. Letting
+      // a 3-minute estimate shorten that would put us back to $7 wins.
       const cap = minutesForSpikeBudget(n, EXPOSED_SPIKE_BUDGET, inst.ticksPerSec);
       const maxMins = Math.max(1, Math.floor(cap * 10) / 10);
       return {
