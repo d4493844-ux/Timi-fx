@@ -16,6 +16,7 @@
 //
 //   GET  /timi-analysis?symbol=BOOM500&granularity=60&horizon=10&spread=2
 // ─────────────────────────────────────────────────────────────────────────────
+import { condRow } from "./cond_row.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { feedLine } from "./risk_engine.ts";
 
@@ -639,7 +640,8 @@ Deno.serve(async (req) => {
     // with the service key so the EA needs no anon key and mt5_signals needs no RLS
     // opening. Plain text out, because MQL5 has no JSON parser worth the risk.
     const action = String(pick("action", "")).trim();
-    if (action === "signals" || action === "consume" || action === "fill") {
+    if (action === "signals" || action === "consume" || action === "fill" ||
+        action === "cond_entry" || action === "cond_close" || action === "shadow") {
       const key = req.headers.get("x-timi-key") ?? String(pick("key", ""));
       const want = Deno.env.get("TIMI_TRADE_KEY") ?? "";
       if (!want || key !== want)
@@ -682,6 +684,60 @@ Deno.serve(async (req) => {
         // Idempotent on position_id: the EA retries a failed send, and one position
         // closing twice in the table would double-count in the posterior.
         const { error } = await sbx.from("mt5_fills")
+          .upsert(row, { onConflict: "position_id" });
+        return new Response(error ? `ERR ${error.message}\n` : "OK\n",
+                            { status: error ? 500 : 200, headers: TEXT });
+      }
+
+      // ── condition log: the data set the loss review runs on ─────────────────────
+      // Three actions, one row. cond_entry opens the row when the trade opens and
+      // cond_close completes it, both upserting on position_id so a retried send
+      // updates the row instead of adding a second one. shadow writes a virtual trade,
+      // which is the chance baseline every real result is measured against.
+      //
+      // Fields the table has get their own column; anything else is folded into extra,
+      // so a new field in the EA needs no schema change. The EA sends price units, not
+      // MT5 points, and nothing here rescales - a silent unit conversion is how a
+      // figure ends up out by a factor of a thousand.
+      if (action === "cond_entry" || action === "cond_close" || action === "shadow") {
+        const row = condRow(body as Record<string, unknown>);
+        const extra = (row.extra ?? {}) as Record<string, unknown>;
+
+        if (action === "shadow") {
+          if (!row.shadow_key)
+            return new Response("ERR missing shadow_key\n", { status: 400, headers: TEXT });
+          row.closed_at = new Date().toISOString();
+          delete row.position_id;
+          const { error } = await sbx.from("shadow_trades")
+            .upsert(row, { onConflict: "shadow_key" });
+          return new Response(error ? `ERR ${error.message}\n` : "OK\n",
+                              { status: error ? 500 : 200, headers: TEXT });
+        }
+
+        if (!row.position_id)
+          return new Response("ERR missing position_id\n", { status: 400, headers: TEXT });
+        row.position_id = String(row.position_id);
+        if (action === "cond_close") row.closed_at = new Date().toISOString();
+        if (action === "cond_entry" && (!row.symbol || (row.side !== "BUY" && row.side !== "SELL")))
+          return new Response("ERR symbol and side required\n", { status: 400, headers: TEXT });
+
+        // cond_close can land before cond_entry if the entry send was still queued, so
+        // the close must not fail on the missing not-null columns. Upsert fills them in
+        // from the close payload where it has them, and cond_entry completes the row
+        // when it arrives - it never overwrites the close, because the two carry
+        // disjoint fields.
+        if (action === "cond_close" && !row.symbol) {
+          const { data: ex } = await sbx.from("trade_conditions")
+            .select("symbol").eq("position_id", row.position_id).maybeSingle();
+          if (!ex) {
+            row.symbol = "unknown";
+            row.side   = "BUY";
+            (row.extra as Record<string, unknown> ?? (row.extra = {}));
+            (row.extra as Record<string, unknown>).close_before_entry = true;
+          }
+        }
+
+        const { error } = await sbx.from("trade_conditions")
           .upsert(row, { onConflict: "position_id" });
         return new Response(error ? `ERR ${error.message}\n` : "OK\n",
                             { status: error ? 500 : 200, headers: TEXT });

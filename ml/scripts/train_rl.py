@@ -25,12 +25,17 @@ import urllib.request
 from datetime import datetime
 
 # ── Supabase config ──
-SVC = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBlZGJ1cGdqeGxjdW1pZHdva3RjIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3MjMyNzQ1MiwiZXhwIjoyMDg3OTAzNDUyfQ.Ktm6Hj88LIJubB-WSPEZEhDNQwpZ5Gyw7nH2IWJI0fo"
+# The service_role key bypasses row level security on every table, bot_config
+# included, so it is read from the environment and never written down here. Export it
+# before running:  export SUPABASE_SERVICE_ROLE_KEY="..."
+SVC = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+if not SVC:
+    raise SystemExit("SUPABASE_SERVICE_ROLE_KEY is not set. Export it, then run again.")
 BASE = "https://pedbupgjxlcumidwoktc.supabase.co/rest/v1"
 HDRS = {"apikey": SVC, "Authorization": f"Bearer {SVC}", "Content-Type": "application/json"}
 
 # ── RL Hyperparameters ──
-STATE_DIM    = 20   # compressed state (regime+conf+recent stats)
+STATE_DIM    = 32   # 0-19 as before, 20-31 the logged entry conditions and rule hits
 ACTION_DIM   = 5    # SKIP/BUY/SELL/BUY_LARGE/SELL_LARGE
 LEARNING_RATE = 0.001
 GAMMA        = 0.95  # discount factor
@@ -112,7 +117,18 @@ class PolicyNetwork:
         }
 
     def from_dict(self, d):
-        self.W1 = np.array(d["W1"]); self.b1 = np.array(d["b1"])
+        # A stored policy from before the state grew has a W1 of (20, hidden). Loading
+        # it into a 32-input network does not fail here - it fails on the first forward
+        # pass, in production. The shape is checked instead, and a policy that does not
+        # match is left behind: the freshly initialised weights are kept and training
+        # starts again from the trade history, which is a day of catching up rather
+        # than a crash loop.
+        W1 = np.array(d["W1"])
+        if W1.shape != self.W1.shape:
+            print(f"  stored policy has W1 {W1.shape}, this build needs {self.W1.shape} "
+                  f"- keeping fresh weights and retraining from history")
+            return self
+        self.W1 = W1; self.b1 = np.array(d["b1"])
         self.W2 = np.array(d["W2"]); self.b2 = np.array(d["b2"])
         self.Wp = np.array(d["Wp"]); self.bp = np.array(d["bp"])
         self.Wv = np.array(d["Wv"]); self.bv = np.array(d["bv"])
@@ -131,8 +147,19 @@ SYMBOL_MAP = {
     "frxGBPJPY":14,"frxEURGBP":15,
 }
 
+def _f(trade: dict, key: str, default: float = 0.0) -> float:
+    """A logged condition as a float, with a default when it was not recorded."""
+    v = trade.get(key)
+    if v is None: return default
+    try:
+        x = float(v)
+        return x if x == x and abs(x) != float('inf') else default
+    except (TypeError, ValueError):
+        return default
+
+
 def build_state(trade: dict, recent_trades: list) -> np.ndarray:
-    """Build 20-dim state vector from trade context"""
+    """Build the state vector: 0-19 from the trade row, 20-31 from the condition log"""
     state = np.zeros(STATE_DIM)
 
     # 1. Symbol one-hot compressed (0-3)
@@ -218,17 +245,72 @@ def build_state(trade: dict, recent_trades: list) -> np.ndarray:
     # 15. Trending regime (19)
     state[19] = 1.0 if regime in ['Uptrend','Downtrend'] else 0.0
 
+    # ── 16. the logged entry conditions (20-29) ────────────────────
+    # Every one of these is a condition the daily review also buckets, so the agent
+    # sees the same state the review reasons about. All are in PRICE UNITS as logged,
+    # scaled here only to keep the network inputs in a similar range; nothing is
+    # converted to points.
+    state[20] = min(_f(trade, 'ticks_since_spike') / 500.0, 2.0)
+    state[21] = min(max(_f(trade, 'secs_since_spike'), 0.0) / 600.0, 2.0)
+    med = _f(trade, 'spike_median_20')
+    state[22] = min(_f(trade, 'last_spike_size') / med, 3.0) if med > 0 else 0.0
+    state[23] = min(_f(trade, 'spike_p90_20') / 50.0, 2.0)
+    state[24] = min(_f(trade, 'spikes_last_30min') / 6.0, 2.0)
+    gr = _f(trade, 'grind_speed_ratio')
+    state[25] = np.tanh(gr - 1.0) if gr > 0 else 0.0
+    state[26] = min(_f(trade, 'dist_below_1h_high') / 50.0, 2.0)
+    state[27] = min(_f(trade, 'spread_at_entry') / 1.0, 2.0)
+    state[28] = min(_f(trade, 'losses_in_row_before') / 5.0, 1.0)
+    state[29] = min(_f(trade, 'mins_to_swap') / 1440.0, 1.0)
+
+    # ── 17. what the review thinks of this state (30-31) ───────────
+    # A watch rule says "this bucket looked bad and is being observed"; a block says
+    # "it kept looking bad on trades the review had not seen". Handing both to the
+    # agent is what lets it learn when SKIP pays, rather than only being overruled.
+    state[30] = 1.0 if trade.get('watch_hit') else 0.0
+    state[31] = 1.0 if trade.get('block_hit') else 0.0
+
     return state.astype(np.float32)
 
+def realised_r(trade: dict):
+    """
+    Realised R AFTER swap and commission, or None when the row cannot give it.
+
+    result_r as the exit manager reports it is a PRICE measurement - close against
+    entry over the initial stop distance - so it carries no costs. result_usd does:
+    it is the deal profit with swap and commission already added. Dividing it by the
+    risk that was actually planned gives R after everything the trade was charged,
+    which is the number the agent should be rewarded on.
+
+    pnl/stake, the old reward, is neither. On a stake-based Deriv contract it is a
+    return on stake; on an MT5 position with a stop it is not R at all, and it treats
+    a 0.2R scratch and a 2R winner as the same shape of outcome.
+    """
+    usd  = trade.get('result_usd')
+    risk = trade.get('planned_risk_usd')
+    try:
+        if usd is not None and risk is not None and abs(float(risk)) > 1e-9:
+            return float(usd) / abs(float(risk))
+    except (TypeError, ValueError):
+        pass
+    r = trade.get('result_r')                  # no costs, but better than nothing
+    try:
+        return float(r) if r is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def compute_reward(trade: dict) -> float:
-    """
-    Shaped reward function:
-    - Win: +pnl/stake (normalized profit)
-    - Loss: -pnl/stake (normalized loss)
-    - Large win: bonus
-    - Error: penalty
-    - Consecutive wins: bonus streak
-    """
+    """Reward in realised R after costs, falling back to the old return on stake."""
+    r = realised_r(trade)
+    if r is not None:
+        # Asymmetric shaping kept from the old function: a large loss weighs more than
+        # a large win, because a gapped stop on the exposed side is the thing the agent
+        # most needs to learn to avoid.
+        if r > 1.0:  r *= 1.3
+        if r < -0.8: r *= 1.5
+        return float(max(-3.0, min(3.0, r)))
+
     result = trade.get('result','')
     pnl    = float(trade.get('pnl') or 0)
     stake  = float(trade.get('stake') or 1)
@@ -251,12 +333,62 @@ def compute_reward(trade: dict) -> float:
 # ─────────────────────────────────────────────
 # SUPABASE OPERATIONS
 # ─────────────────────────────────────────────
-def load_trades():
-    req = urllib.request.Request(
-        f"{BASE}/trades?select=id,symbol,result,pnl,stake,confidence,patterns,created_at&account_name=eq.edge_function&result=in.(win,loss,WIN,LOSS)&order=created_at.asc&limit=2000",
-        headers={"apikey":SVC,"Authorization":f"Bearer {SVC}"}
-    )
+def _get(path: str):
+    req = urllib.request.Request(f"{BASE}/{path}",
+        headers={"apikey": SVC, "Authorization": f"Bearer {SVC}"})
     return json.loads(urllib.request.urlopen(req).read())
+
+
+def _bucket_of(v, lo, hi):
+    if v is None: return None
+    try: x = float(v)
+    except (TypeError, ValueError): return None
+    if x != x: return None
+    return 'low' if x < lo else ('mid' if x < hi else 'high')
+
+
+def load_trades():
+    """
+    The condition log first, then the Deriv trades table.
+
+    trade_conditions is where MT5 trades live, and it is the only source carrying the
+    entry conditions and a cost-inclusive result. The trades table only ever held the
+    Deriv API path, which is why the learning parts never saw a single Boom 500 trade.
+    """
+    rows = []
+    try:
+        cond = _get("trade_conditions?select=*&closed_at=not.is.null"
+                    "&result_r=not.is.null&order=closed_at.asc&limit=5000")
+        try:
+            cuts  = {c['field']: c for c in _get("review_buckets?select=field,cut_low,cut_high")}
+            rules = _get("review_rules?select=symbol,side,field,bucket,state"
+                         "&state=in.(watch,block)")
+        except Exception:
+            cuts, rules = {}, []
+        for t in cond:
+            t['result'] = 'win' if (t.get('result_r') or 0) > 0 else 'loss'
+            t['patterns'] = f"regime:{t.get('regime') or 'unknown'}"
+            t['created_at'] = t.get('opened_at') or t.get('closed_at') or ''
+            for r in rules:
+                c = cuts.get(r['field'])
+                if not c: continue
+                if (t.get('symbol') == r['symbol']
+                        and str(t.get('side', '')).upper() == r['side']
+                        and _bucket_of(t.get(r['field']), c['cut_low'], c['cut_high']) == r['bucket']):
+                    t['watch_hit' if r['state'] == 'watch' else 'block_hit'] = True
+        rows.extend(cond)
+    except Exception as e:
+        print(f"  trade_conditions unavailable ({e}); falling back to the trades table")
+
+    try:
+        rows.extend(_get("trades?select=id,symbol,result,pnl,stake,confidence,patterns,created_at"
+                         "&account_name=eq.edge_function&result=in.(win,loss,WIN,LOSS)"
+                         "&order=created_at.asc&limit=2000"))
+    except Exception as e:
+        print(f"  trades table unavailable ({e})")
+
+    rows.sort(key=lambda t: str(t.get('created_at') or ''))
+    return rows
 
 def save_policy(policy: PolicyNetwork, metadata: dict):
     payload = json.dumps({

@@ -16,8 +16,12 @@ WIN_RATES = {
 }
 
 SUPABASE_URL = "https://pedbupgjxlcumidwoktc.supabase.co"
-SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBlZGJ1cGdqeGxjdW1pZHdva3RjIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3MjMyNzQ1MiwiZXhwIjoyMDg3OTAzNDUyfQ.Ktm6Hj88LIJubB-WSPEZEhDNQwpZ5Gyw7nH2IWJI0fo"
-
+# The service_role key bypasses row level security on every table, bot_config
+# included, so it is read from the environment and never written down here. Export it
+# before running:  export SUPABASE_SERVICE_ROLE_KEY="..."
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+if not SUPABASE_KEY:
+    raise SystemExit("SUPABASE_SERVICE_ROLE_KEY is not set. Export it, then run again.")
 SYMBOLS = ["BOOM500","CRASH500","BOOM1000","CRASH1000","frxUSDJPY","cryBTCUSD","R_10","R_25","R_50","R_75","R_100","JD10","JD25","JD50","JD75","JD100","frxEURUSD","frxGBPUSD","frxXAUUSD","cryETHUSD","frxEURGBP","frxXAGUSD"]
 FEATURES = [
     'rsi', 'macd_hist', 'bb_pos', 'bb_width',

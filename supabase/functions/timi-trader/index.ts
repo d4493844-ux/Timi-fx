@@ -1451,63 +1451,115 @@ async function checkAIBrainPatterns(
 // completed trades and extracts win/loss patterns
 // ─────────────────────────────────────────────
 async function aiBrainLearn(supabase: any): Promise<void> {
+  // Learn each closed trade EXACTLY ONCE.
+  //
+  // The previous version re-read every win and loss from the last 24 hours on every
+  // cycle and incremented learned_rules again each time. The block threshold in
+  // checkAIBrainPatterns is loss_count >= 3 with a loss rate above 0.65, so a single
+  // real loss with no matching win in the window reached 3 losses in three cycles and
+  // blocked its own pattern - a rule built from one trade. At a three-minute cycle that
+  // is nine minutes from one loss to a standing block, and the count kept climbing for
+  // 24 hours after.
+  //
+  // Each source row now carries learned_at. Rows are stamped BEFORE the counts are
+  // applied: if the stamp succeeds and the count update then fails, one trade goes
+  // unlearned, which costs almost nothing. The reverse order risks counting a trade
+  // twice, which is the bug being fixed.
   try {
-    // Get trades completed in last 24 hours with a result
+    type Learn = { fp: string; symbol: string; action: string; isWin: boolean };
+    const batch: Learn[] = [];
+    const stampTC: string[] = [];
+    const stampTR: string[] = [];
+
+    // ── MT5 trades, from the condition log ──────────────────────────
+    // result_r is realised R measured against the position's own initial stop by the
+    // exit manager, so a win is R above the round-trip cost rather than above zero.
+    const { data: condRows } = await supabase
+      .from("trade_conditions")
+      .select("position_id, symbol, side, regime, brain_fingerprint, result_r, spread_at_entry")
+      .is("learned_at", null)
+      .not("closed_at", "is", null)
+      .not("result_r", "is", null)
+      .limit(200);
+
+    for (const t of (condRows || [])) {
+      const fp = t.brain_fingerprint && String(t.brain_fingerprint).length > 0
+        ? String(t.brain_fingerprint)
+        : `${t.symbol}|${t.side}|regime:${t.regime || "unknown"}`;
+      batch.push({ fp, symbol: t.symbol, action: t.side, isWin: Number(t.result_r) > 0 });
+      stampTC.push(String(t.position_id));
+    }
+
+    // ── Deriv API trades, from the trades table ─────────────────────
     const { data: recentTrades } = await supabase
       .from("trades")
-      .select("symbol, type, result, confidence, rsi, macd_hist, ema_stack, bb_position, stoch, patterns, session")
+      .select("id, symbol, type, result, confidence, rsi, macd_hist, ema_stack, bb_position, stoch, patterns, session")
       .in("result", ["win", "loss"])
-      .gte("created_at", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString())
+      .is("learned_at", null)
       .order("created_at", { ascending: false })
-      .limit(50);
+      .limit(200);
 
-    if (!recentTrades || recentTrades.length === 0) return;
-
-    for (const trade of recentTrades) {
+    for (const trade of (recentTrades || [])) {
+      stampTR.push(String(trade.id));
       if (!trade.rsi || !trade.session) continue;
-
-      // Rebuild fingerprint from stored trade data
       const rsiZone  = trade.rsi < 35 ? "oversold" : trade.rsi > 65 ? "overbought" : "neutral";
       const emaStack = trade.ema_stack === 1 ? "bull" : trade.ema_stack === -1 ? "bear" : "mixed";
       const bbZone   = trade.bb_position > 0.8 ? "top" : trade.bb_position < 0.2 ? "bottom" : "mid";
       const t5m      = trade.patterns?.includes("trend5m:1") ? "up" : trade.patterns?.includes("trend5m:-1") ? "down" : "flat";
       const regime   = trade.patterns?.match(/regime:(\w+)/)?.[1] || "unknown";
-      const fingerprint = `${trade.symbol}|${trade.type}|${rsiZone}|${emaStack}|${bbZone}|${t5m}|${regime}|${trade.session}`;
+      batch.push({
+        fp: `${trade.symbol}|${trade.type}|${rsiZone}|${emaStack}|${bbZone}|${t5m}|${regime}|${trade.session}`,
+        symbol: trade.symbol, action: trade.type, isWin: trade.result === "win",
+      });
+    }
 
-      const isWin  = trade.result === "win";
-      const update = isWin
-        ? { win_count: 1, rule_type: "win" }
-        : { loss_count: 1, rule_type: "loss" };
+    if (batch.length === 0) return;
 
-      // Upsert into learned_rules — increment counts
+    // ── stamp first ─────────────────────────────────────────────────
+    const stampedAt = new Date().toISOString();
+    if (stampTC.length > 0)
+      await supabase.from("trade_conditions").update({ learned_at: stampedAt }).in("position_id", stampTC);
+    if (stampTR.length > 0)
+      await supabase.from("trades").update({ learned_at: stampedAt }).in("id", stampTR);
+
+    // ── then apply, one write per fingerprint ───────────────────────
+    // Two trades of the same pattern in one batch must add 2, not 1, so the batch is
+    // folded by fingerprint before anything is written.
+    const agg = new Map<string, { symbol: string; action: string; w: number; l: number }>();
+    for (const b of batch) {
+      const cur = agg.get(b.fp) || { symbol: b.symbol, action: b.action, w: 0, l: 0 };
+      if (b.isWin) cur.w++; else cur.l++;
+      agg.set(b.fp, cur);
+    }
+
+    for (const [fp, a] of agg) {
       const { data: existing } = await supabase
         .from("learned_rules")
         .select("id, win_count, loss_count")
-        .eq("fingerprint", fingerprint)
-        .single();
+        .eq("fingerprint", fp)
+        .maybeSingle();
+
+      const w = (existing?.win_count  || 0) + a.w;
+      const l = (existing?.loss_count || 0) + a.l;
 
       if (existing) {
         await supabase.from("learned_rules").update({
-          win_count:  (existing.win_count  || 0) + (isWin ? 1 : 0),
-          loss_count: (existing.loss_count || 0) + (isWin ? 0 : 1),
-          rule_type:  (existing.loss_count || 0) + (isWin ? 0 : 1) > (existing.win_count || 0) + (isWin ? 1 : 0) ? "loss" : "win",
-          updated_at: new Date().toISOString(),
+          win_count: w, loss_count: l,
+          rule_type: l > w ? "loss" : "win",
+          updated_at: stampedAt,
         }).eq("id", existing.id);
       } else {
         await supabase.from("learned_rules").insert({
-          fingerprint,
-          symbol:     trade.symbol,
-          action:     trade.type,
-          win_count:  isWin ? 1 : 0,
-          loss_count: isWin ? 0 : 1,
-          rule_type:  isWin ? "win" : "loss",
-          updated_at: new Date().toISOString(),
+          fingerprint: fp, symbol: a.symbol, action: a.action,
+          win_count: w, loss_count: l,
+          rule_type: l > w ? "loss" : "win",
+          updated_at: stampedAt,
         });
       }
     }
-    console.log(`🧠 AI Brain learned from ${recentTrades.length} recent trades`);
+    console.log(`AI Brain learned ${batch.length} trades once each (${agg.size} patterns touched)`);
   } catch(e) {
-    console.log(`⚠️ AI Brain learn error (table may not exist yet): ${e}`);
+    console.log(`AI Brain learn error: ${e}`);
   }
 }
 
@@ -5846,7 +5898,8 @@ async function handleRequest(req: Request): Promise<Response> {
       }
     } catch (e) { console.log(`⚠️ daily_run balance sync failed, using cache: $${dbal}`); }
     const origin = "https://pedbupgjxlcumidwoktc.supabase.co/functions/v1/timi-trader";
-    const auth = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBlZGJ1cGdqeGxjdW1pZHdva3RjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzIzMjc0NTIsImV4cCI6MjA4NzkwMzQ1Mn0.lscyzf9JN82ZihHLD0VC4broyMMfm7WL9MIvXRmwZG8";
+    // Read from the environment, not written into a file that is in a public repo.
+    const auth = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
     async function getSignal(action){
       try {
         const r = await fetch(`${origin}?action=${action}`, { headers: { apikey: auth, Authorization: `Bearer ${auth}` } });
