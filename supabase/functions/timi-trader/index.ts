@@ -1798,54 +1798,180 @@ function hawkesIntensity(
   return mu + alpha * excitation;
 }
 
-function detectLastSpike(ticks: number[], isBoom: boolean): number {
-  // Detect where the last spike occurred in tick history
-  // Boom spike: single tick with abnormally large upward move
-  // Crash spike: single tick with abnormally large downward move
-  if (ticks.length < 10) return ticks.length; // no data → assume far back
+const SPIKE_LOOKBACK = 3000;   // was 600, which could not see one average gap
 
-  const diffs = ticks.slice(1).map((t, i) => t - ticks[i]);
-  const meanAbs = diffs.reduce((s, d) => s + Math.abs(d), 0) / diffs.length;
-  const spikeThreshold = meanAbs * 8; // spike = 8× normal move
+// The measured spike hazard, written by research/analysis_checker/boom_entry_exit.py.
+// Until that script has run there is no row, and with no row the gates can only log -
+// which is the right default, because the belief they encode is exactly what it measures.
+type HazardRow = {
+  symbol: string; age_bucket: string; p_spike_180: number | null;
+  p_spike_498: number | null; n_gaps: number | null; cv: number | null;
+  nbu_p: number | null; verdict: string | null;
+  mean_spike: number | null; leftover_mean: number | null;
+};
+const HAZARD_CACHE: { at: number; rows: HazardRow[] } = { at: 0, rows: [] };
+const HAZARD_TTL_MS = 30 * 60 * 1000;
 
-  // Scan backwards for last spike
+async function loadHazard(sb: any): Promise<HazardRow[]> {
+  if (Date.now() - HAZARD_CACHE.at < HAZARD_TTL_MS) return HAZARD_CACHE.rows;
+  try {
+    const { data } = await sb.from("spike_hazard").select("*");
+    HAZARD_CACHE.rows = (data || []) as HazardRow[];
+    HAZARD_CACHE.at = Date.now();
+  } catch (_e) {
+    HAZARD_CACHE.rows = [];
+    HAZARD_CACHE.at = Date.now();
+  }
+  return HAZARD_CACHE.rows;
+}
+
+// The measured plan table, written by boom_entry_exit.py: win chance, average win,
+// average loss and average minutes for each stop and target, in average spikes.
+type PlanRow = {
+  symbol: string; side: string; stop_spikes: number; target_spikes: number;
+  win_chance: number | null; avg_win: number | null; avg_loss: number | null;
+  avg_minutes: number | null;
+};
+const PLAN_CACHE: { at: number; rows: PlanRow[] } = { at: 0, rows: [] };
+
+async function loadPlanTable(sb: any): Promise<PlanRow[]> {
+  if (Date.now() - PLAN_CACHE.at < HAZARD_TTL_MS) return PLAN_CACHE.rows;
+  try {
+    const { data } = await sb.from("boom_plan_table").select("*");
+    PLAN_CACHE.rows = (data || []) as PlanRow[];
+    PLAN_CACHE.at = Date.now();
+  } catch (_e) {
+    PLAN_CACHE.rows = [];
+    PLAN_CACHE.at = Date.now();
+  }
+  return PLAN_CACHE.rows;
+}
+
+// What this plan is really expected to return, after costs.
+//
+// winProb is computed as target / (target + stop), which is the formula for a price
+// that walks without jumping. It treats every loss as the size of the stop. On Boom a
+// spike carries PAST the stop by about one more whole spike, so a SELL that the formula
+// calls a 62% winner only breaks even at 72%. Where the plan table has a measured row
+// for this stop and target, the real numbers replace the formula.
+function expectedAfterSpread(rows: PlanRow[], symbol: string, side: string,
+                             stopSpikes: number, targetSpikes: number): {
+  win_chance: number; avg_win: number; avg_loss: number; expected: number;
+  source: string } | null {
+  // boom_plan_table rows are in AVERAGE SPIKES and already AFTER the spread: the
+  // research script charges the round trip inside each simulated trade. So nothing is
+  // subtracted here - doing it again would count the spread twice. avg_loss is negative.
+  const mine = rows.filter(r => symKey(r.symbol) === symKey(symbol) && r.side === side);
+  if (mine.length === 0) return null;
+  let best: PlanRow | null = null;
+  let bestD = Infinity;
+  for (const r of mine) {
+    const d = Math.abs(r.stop_spikes - stopSpikes) + Math.abs(r.target_spikes - targetSpikes);
+    if (d < bestD) { bestD = d; best = r; }
+  }
+  // A plan far outside the measured grid has no honest row to borrow from.
+  if (!best || best.win_chance === null || bestD > 0.5) return null;
+  const w = best.win_chance;
+  const aw = best.avg_win ?? 0;
+  const al = best.avg_loss ?? 0;
+  return { win_chance: w, avg_win: aw, avg_loss: al,
+           expected: w * aw + (1 - w) * al, source: "boom_plan_table" };
+}
+
+// "BOOM500", "Boom 500 Index" and "boom500" all name the same instrument. The research
+// script and the scan use different names, so every table lookup compares through this.
+function symKey(s: string): string {
+  return String(s || "").toUpperCase().replace(/INDEX/g, "").replace(/[^A-Z0-9]/g, "");
+}
+
+function ageBucketName(ticksSinceSpike: number): string {
+  if (ticksSinceSpike < 100) return "0-100";
+  if (ticksSinceSpike < 250) return "100-250";
+  if (ticksSinceSpike < 400) return "250-400";
+  return "400-plus";
+}
+
+// The chance of a spike over this plan's hold, for this age, as measured. Returns null
+// when the research has not run or did not find memory, and null means "do not gate".
+function measuredSpikeChance(rows: HazardRow[], symbol: string,
+                             ticksSinceSpike: number | null,
+                             holdTicks: number): number | null {
+  if (ticksSinceSpike === null) return null;
+  const mine = rows.filter(r => symKey(r.symbol) === symKey(symbol));
+  if (mine.length === 0) return null;
+  if (!mine.some(r => r.verdict === "rising")) return null;
+  const row = mine.find(r => r.age_bucket === ageBucketName(ticksSinceSpike));
+  if (!row) return null;
+  const v = holdTicks >= 340 ? row.p_spike_498 : row.p_spike_180;
+  return typeof v === "number" && isFinite(v) ? v : null;
+}
+
+// Ticks since the last spike, or null when none was found in the window.
+//
+// Two changes. The window was 600 ticks against an average gap of 489, so about three
+// scans in ten contained no spike at all - and the old version then returned
+// ticks.length, which the gates read as "very overdue". Every one of those scans
+// blocked a SELL and passed a BUY on the strength of not having looked far enough back.
+// It now returns null, and null is NOT overdue; it is unknown.
+//
+// The threshold is the MEDIAN absolute move rather than the mean, times 5 rather than
+// 8, which is the rule the exit manager already uses. The mean is dragged up by the
+// very spikes being looked for, so a mean-based threshold rises after a big spike and
+// misses the next smaller one.
+function detectLastSpike(ticks: number[], isBoom: boolean): number | null {
+  if (ticks.length < 20) return null;
+
+  const win = ticks.slice(-SPIKE_LOOKBACK);
+  const diffs = win.slice(1).map((t, i) => t - win[i]);
+  if (diffs.length < 10) return null;
+
+  const absSorted = diffs.map(Math.abs).sort((a, b) => a - b);
+  const mid = absSorted.length >> 1;
+  const median = absSorted.length % 2
+    ? absSorted[mid]
+    : 0.5 * (absSorted[mid - 1] + absSorted[mid]);
+  if (!(median > 0)) return null;
+  const spikeThreshold = median * 5;
+
   for (let i = diffs.length - 1; i >= 0; i--) {
     const isSpikeMove = isBoom ? diffs[i] > spikeThreshold : diffs[i] < -spikeThreshold;
-    if (isSpikeMove) {
-      return diffs.length - i; // ticks since last spike
-    }
+    if (isSpikeMove) return diffs.length - i;
   }
-  return ticks.length; // no spike found → all ticks elapsed
+  return null;                     // age unknown, which is not the same as overdue
 }
 
 function poissonSpikeProbability(
   symbol: string,
-  ticksSinceLastSpike: number,
+  ticksSinceLastSpike: number | null,
   lookAheadTicks: number = 50
-): { probability: number; overdue: boolean; overdueRatio: number; verdict: string } {
+): { probability: number; overdue: boolean; overdueRatio: number | null; verdict: string } {
   const avgTicks = BOOM_CRASH_AVG_TICKS[symbol] || 1000;
 
-  // Base Poisson probability (memoryless)
-  const baseProbability = 1 - Math.exp(-lookAheadTicks / avgTicks);
+  // The memoryless chance, and nothing on top of it.
+  //
+  // The old version multiplied this by up to 3x when the spike looked overdue, on the
+  // belief that the generator "catches up to its average". That belief has never been
+  // tested on enough data to tell it from luck: the reading it came from was about 20
+  // spike gaps, and 20 gaps from a clock with no memory at all land anywhere from 0.67
+  // to 1.26 on the same measure. The boost is gone. When the research script settles
+  // the question on 200+ gaps, the measured chance by age comes from spike_hazard,
+  // where it can be read rather than assumed.
+  const probability = 1 - Math.exp(-lookAheadTicks / avgTicks);
 
-  // Overdue ratio: how many "expected intervals" have elapsed
-  const overdueRatio = ticksSinceLastSpike / avgTicks;
-  const overdue = overdueRatio > 0.85; // 85% of average elapsed = getting close
+  const overdueRatio = ticksSinceLastSpike === null
+    ? null
+    : ticksSinceLastSpike / avgTicks;
+  const overdue = overdueRatio !== null && overdueRatio > 0.85;
 
-  // Overdue boost: pseudo-RNG tends to catch up to its average
-  // Empirically tested: boost caps at 3× base probability
-  const overdueMultiplier = overdue
-    ? 1 + Math.min(overdueRatio - 0.85, 1.5) * 2
-    : 1.0;
-
-  const probability = Math.min(baseProbability * overdueMultiplier, 0.95);
-
-  // Minimum threshold for trade entry: 8% chance of spike in next 50 ticks
-  // This eliminates entries when we're at tick 10/1000 (just had a spike)
+  // The 8% floor is kept for the log only. On BOOM500 the memoryless chance over 50
+  // ticks is 9.7%, above the floor, so this gate could never block a Boom 500 signal -
+  // it has been dead code acting as a safety rail.
   const minThreshold = 0.08;
-  const verdict = probability >= minThreshold
-    ? `✅ spike_prob=${(probability*100).toFixed(1)}% (overdue:${overdue}, ratio:${overdueRatio.toFixed(2)})`
-    : `❌ too_early spike_prob=${(probability*100).toFixed(1)}% (${ticksSinceLastSpike}/${avgTicks} ticks elapsed)`;
+  const verdict = ticksSinceLastSpike === null
+    ? `spike_age=unknown (no spike within ${SPIKE_LOOKBACK} ticks) spike_prob=${(probability*100).toFixed(1)}%`
+    : probability >= minThreshold
+      ? `spike_prob=${(probability*100).toFixed(1)}% (ratio:${overdueRatio!.toFixed(2)}, no boost)`
+      : `spike_prob=${(probability*100).toFixed(1)}% below ${minThreshold} (logged only, never blocks)`;
 
   return { probability, overdue, overdueRatio, verdict };
 }
@@ -2960,9 +3086,18 @@ function firstPassageTime(
   // Use known vol for synthetics, GARCH for everything else
   const baseVol = KNOWN_VOL[symbol] || Math.max(garchVol, 0.001);
 
-  // Session-adjusted volatility — London/NY overlap has higher vol
+  // Session-adjusted volatility — but only where sessions exist.
+  //
+  // Deriv runs the synthetic indices from a random number generator at the same
+  // settings around the clock. There is no London open on Boom 500. Raising the stop
+  // and target 30% between 12:00 and 16:00 UTC and cutting them 30% at night moved
+  // every plan on those symbols by the hour for no reason in the price, so the same
+  // signal got a different plan depending on when it arrived.
+  const _synthetic = /^(BOOM|CRASH|R_|1HZ|JD|stpRNG|RDBEAR|RDBULL)/i.test(symbol)
+                     || /^(step|range)/i.test(symbol);
   const h = new Date().getUTCHours();
-  const sessionMult = (h >= 12 && h < 16) ? 1.3  // overlap — high vol
+  const sessionMult = _synthetic ? 1.0
+                    : (h >= 12 && h < 16) ? 1.3  // overlap — high vol
                     : (h >= 7  && h < 21) ? 1.0  // active session
                     : 0.7;                         // off hours — low vol
   const adjVol = baseVol * sessionMult;
@@ -3050,7 +3185,13 @@ function firstPassageTime(
   const rawSlPct = Math.min(finalTpPct * slMult, 0.90);
   const slPct = rawSlPct;
 
-  // Calculate actual win probability
+  // Calculate actual win probability.
+  //
+  // For Boom and Crash this number is wrong and the server knows it: it assumes the
+  // loss equals the stop, when a spike carries past the stop by about one more spike.
+  // The honest figure comes from boom_plan_table in expectedAfterSpread() and is
+  // attached to the signal as expected_result_after_spread; this stays as the fallback
+  // for symbols with no measured row, and for everything that does not jump.
   const winProb = finalTpPct / (finalTpPct + slPct);
 
   // tpMultiplier = TP as fraction of stake (for contract_update)
@@ -6601,18 +6742,25 @@ async function handleRequest(req: Request): Promise<Response> {
       if (isSpikeSym) {
         try {
           const isBoom   = symbol.startsWith("BOOM");
-          const rawTicks = await fetchTicks(symbol, 600);
+          // The spike age needs SPIKE_LOOKBACK ticks (600 could not see one average gap
+          // three scans in ten). Everything else below was tuned on 600 ticks and keeps
+          // exactly that view, so its behaviour does not change.
+          const longTicks = await fetchTicks(symbol, SPIKE_LOOKBACK);
+          const rawTicks  = longTicks.slice(-600);
+          if (longTicks.length) (globalThis as any)[`${symbol}_last_price`] = Number(longTicks[longTicks.length - 1]);
 
           if (rawTicks.length >= 50) {
             // PHASE 1: Poisson Inter-Spike Arrival Time
-            const ticksSinceSpike = detectLastSpike(rawTicks, isBoom);
+            const ticksSinceSpike = detectLastSpike(longTicks, isBoom);
             const poissonResult   = poissonSpikeProbability(symbol, ticksSinceSpike, 50);
 
             console.log(`📊 ${symbol} Poisson: ${poissonResult.verdict} | ticks_since_spike=${ticksSinceSpike}`);
 
+            // Logged only. Without the overdue boost the 50-tick chance is fixed per index:
+            // 9.7% on Boom 500 but 7.2% on Crash 500, 6.7% on Crash 1000 and 6.1% on
+            // Boom 1000. A blocking 8% floor would shut those three out for good.
             if (poissonResult.probability < 0.08) {
-              scanLog.push(`${symbol}: poisson_blocked — ${poissonResult.verdict}`);
-              continue; // too early — spike just happened or not due yet
+              scanLog.push(`${symbol}: poisson_low_LOGONLY — ${poissonResult.verdict}`);
             }
 
             // PHASE 2: Topological pre-spike pattern
@@ -6629,8 +6777,7 @@ async function handleRequest(req: Request): Promise<Response> {
             const lowConviction = poissonResult.probability < 0.06;
 
             if (lowConviction) {
-              scanLog.push(`${symbol}: poisson_too_low — prob=${(poissonResult.probability*100).toFixed(1)}% < 6%`);
-              continue;
+              scanLog.push(`${symbol}: poisson_too_low_LOGONLY — prob=${(poissonResult.probability*100).toFixed(1)}% < 6%`);
             }
 
             // Attach spike metadata to signal for confidence adjustment
@@ -6750,7 +6897,47 @@ async function handleRequest(req: Request): Promise<Response> {
         // does NOT need this gate — it keeps the loose entry.
         {
           const _sm = (globalThis as any)[`${symbol}_spike_meta`];
-          if (_sm && typeof _sm.overdueRatio === "number") {
+          // ── entry gates, now measurement-driven ────────────────────────
+          // Mode comes from bot_config.boom_entry_gate_mode and defaults to "log".
+          // In "log" mode nothing here refuses a signal; it records what it would have
+          // done. The gates below encode the belief that the spike clock has memory,
+          // and until boom_entry_exit.py settles that on 200+ gaps, throwing away about
+          // half the SELL signals on the strength of ~20 gaps is the larger risk.
+          const _gateMode = String((cfg as any)?.boom_entry_gate_mode || "log");
+          const _enforce  = _gateMode === "enforce";
+          const _hazRows  = await loadHazard(supabase);
+          const _ageTicks: number | null =
+            (_sm && typeof _sm.ticksSinceSpike === "number") ? _sm.ticksSinceSpike
+            : (_sm && typeof _sm.overdueRatio === "number")
+              ? Math.round(_sm.overdueRatio * (BOOM_CRASH_AVG_TICKS[symbol] || 1000))
+              : null;
+          const _holdTicks = Math.round((sig.optimalHoldMins || 5) * 60);
+          const _measured  = measuredSpikeChance(_hazRows, symbol, _ageTicks, _holdTicks);
+
+          if (_measured !== null) {
+            // Memory was confirmed: gate on the measured chance for this age, not on a
+            // fixed ratio. A drift SELL is refused when a spike is too likely over its
+            // hold; a capture BUY is refused when it is not likely enough.
+            const _isDriftM =
+              (symbol.startsWith("BOOM")  && sig.action === "SELL") ||
+              (symbol.startsWith("CRASH") && sig.action === "BUY");
+            const _sellMax = Number((cfg as any)?.boom_sell_spike_max ?? 0.45);
+            const _buyMin  = Number((cfg as any)?.boom_buy_spike_min ?? 0.55);
+            if (_isDriftM && _measured > _sellMax) {
+              scanLog.push(`${symbol}: measured_spike_block${_enforce ? "" : "_LOGONLY"} — ${sig.action}, p(spike over hold)=${(_measured*100).toFixed(0)}% > ${(_sellMax*100).toFixed(0)}%`);
+              if (_enforce) continue;
+            } else if (!_isDriftM && _measured < _buyMin) {
+              scanLog.push(`${symbol}: measured_capture_block${_enforce ? "" : "_LOGONLY"} — ${sig.action}, p(spike over hold)=${(_measured*100).toFixed(0)}% < ${(_buyMin*100).toFixed(0)}%`);
+              if (_enforce) continue;
+            }
+          } else if (_sm && _ageTicks === null) {
+            // No spike inside the lookback. Age is UNKNOWN, and unknown is not overdue:
+            // the old code reported the window length here and every such scan blocked
+            // a SELL and passed a BUY for no reason in the price.
+            scanLog.push(`${symbol}: spike_age_unknown — no spike within ${SPIKE_LOOKBACK} ticks, no gate applied`);
+          }
+
+          if (_sm && typeof _sm.overdueRatio === "number" && _measured === null) {
             const _isCapture =
               (symbol.startsWith("BOOM")  && sig.action === "BUY") ||
               (symbol.startsWith("CRASH") && sig.action === "SELL");
@@ -6764,8 +6951,8 @@ async function handleRequest(req: Request): Promise<Response> {
             const _overdueEnough = _sm.overdueRatio >= _GATE;
             const _burstForming  = (_sm.compressionScore || 0) > 0.30;
             if (_isCapture && !_overdueEnough && !_burstForming) {
-              scanLog.push(`${symbol}: spike_capture_blocked — ${sig.action} (ratio ${_sm.overdueRatio.toFixed(2)}<${_GATE}, compress ${((_sm.compressionScore||0)*100).toFixed(0)}%) — not due, no burst`);
-              continue;
+              scanLog.push(`${symbol}: spike_capture_blocked${_enforce ? "" : "_LOGONLY"} — ${sig.action} (ratio ${_sm.overdueRatio.toFixed(2)}<${_GATE}, compress ${((_sm.compressionScore||0)*100).toFixed(0)}%) — not due, no burst`);
+              if (_enforce) continue;
             }
 
             // ── SELL DANGER-GATE (Lever 1, measured) ───────────────────────
@@ -6781,8 +6968,8 @@ async function handleRequest(req: Request): Promise<Response> {
               (symbol.startsWith("CRASH") && sig.action === "BUY");
             const _DANGER = 0.70;
             if (_isDrift && _sm.overdueRatio >= _DANGER) {
-              scanLog.push(`${symbol}: drift_danger_block — ${sig.action} refused, spike likely (overdueRatio ${_sm.overdueRatio.toFixed(2)} >= ${_DANGER}, rising hazard zone)`);
-              continue;
+              scanLog.push(`${symbol}: drift_danger_block${_enforce ? "" : "_LOGONLY"} — ${sig.action}, overdueRatio ${_sm.overdueRatio.toFixed(2)} >= ${_DANGER} (belief untested; set boom_entry_gate_mode=enforce to act on it)`);
+              if (_enforce) continue;
             }
             if (_isCapture) {
               const _why = _overdueEnough ? `overdue ${_sm.overdueRatio.toFixed(2)}` : `burst compress ${((_sm.compressionScore||0)*100).toFixed(0)}%`;
@@ -7500,15 +7687,23 @@ async function handleRequest(req: Request): Promise<Response> {
             // Gate not run yet (ML path skipped) — run it now
             try {
               const isBoom2   = symbol.startsWith("BOOM");
-              const rawTicks2 = await fetchTicks(symbol, 400);
+              const longTicks2 = await fetchTicks(symbol, SPIKE_LOOKBACK);
+              const rawTicks2  = longTicks2.slice(-400);
+              if (longTicks2.length) (globalThis as any)[`${symbol}_last_price`] = Number(longTicks2[longTicks2.length - 1]);
               if (rawTicks2.length >= 50) {
-                const tss2     = detectLastSpike(rawTicks2, isBoom2);
+                const tss2     = detectLastSpike(longTicks2, isBoom2);
                 const pois2    = poissonSpikeProbability(symbol, tss2, 50);
                 const topo2    = topologicalPreSpikeScore(rawTicks2, 30);
-                const lowConv2 = pois2.probability < 0.08 || (!pois2.overdue && !topo2.preSpikePattern);
+                // The 8% floor only logs (see the main gate). "Not overdue and no squeeze"
+                // is the overdue belief again, so it follows boom_entry_gate_mode.
+                const _enf2    = String((cfg as any)?.boom_entry_gate_mode || "log") === "enforce";
+                const lowConv2 = !pois2.overdue && !topo2.preSpikePattern;
+                if (pois2.probability < 0.08) {
+                  scanLog.push(`${symbol}: fallback_poisson_low_LOGONLY prob=${(pois2.probability*100).toFixed(1)}%`);
+                }
                 if (lowConv2) {
-                  scanLog.push(`${symbol}: fallback_poisson_blocked prob=${(pois2.probability*100).toFixed(1)}%`);
-                  continue;
+                  scanLog.push(`${symbol}: fallback_not_due${_enf2 ? "" : "_LOGONLY"} prob=${(pois2.probability*100).toFixed(1)}%`);
+                  if (_enf2) continue;
                 }
                 console.log(`📊 ${symbol} fallback Poisson: ${pois2.verdict}`);
               }
@@ -7879,15 +8074,77 @@ async function handleRequest(req: Request): Promise<Response> {
           console.log(`🚫 ${_mt5Sym} ${_cand.action} not authorised — not sent to EA`);
           continue;
         }
-        const { error: _e } = await supabase.from("mt5_signals").insert({
+        // ── B5: the plan's real expected result, and the SELL target floor ──────
+        // Everything here is in AVERAGE SPIKES, which is what boom_plan_table is keyed
+        // on, and the stop and target arrive as percentages of price, so they are
+        // converted once using the measured mean spike.
+        let _tpPctOut = _candFpt.tpPct;
+        let _expectedAfter: number | null = null;
+        let _planNote = "";
+        if (/^(BOOM|CRASH)/i.test(_cand.symbol)) {
+          const _hz = await loadHazard(supabase);
+          const _pl = await loadPlanTable(supabase);
+          const _hzRow = _hz.find(r => symKey(r.symbol) === symKey(_mt5Sym));
+          const _mean = Number(_hzRow?.mean_spike || (cfg as any)?.boom_mean_spike_units || 0);
+          // The last price the spike gate saw; if that gate did not run this cycle, the
+          // last 1-minute close. Without a price nothing below can be converted, and the
+          // whole check used to skip silently because nothing ever set this value.
+          let _px = Number((globalThis as any)[`${_cand.symbol}_last_price`] || 0);
+          if (!(_px > 0)) {
+            try {
+              const _pc = await fetchCandles(_cand.symbol, 60, 2);
+              if (_pc && _pc.length) _px = parseFloat(_pc[_pc.length - 1].close);
+            } catch (_e) { /* no price: the check is skipped and logged below */ }
+          }
+          if (!(_px > 0)) scanLog.push(`${_cand.symbol}: plan_check_skipped — no price`);
+          if (_mean > 0 && _px > 0) {
+            const _stopSpikes = (_candFpt.slPct * _px) / _mean;
+            const _tgtSpikes  = (_candFpt.tpPct * _px) / _mean;
+            const _exp = expectedAfterSpread(_pl, _mt5Sym, _cand.action,
+                                             _stopSpikes, _tgtSpikes);
+            if (_exp) {
+              _expectedAfter = _exp.expected;
+              _planNote = ` measured win ${(_exp.win_chance * 100).toFixed(0)}% ` +
+                          `exp ${_exp.expected >= 0 ? "+" : ""}${_exp.expected.toFixed(3)} spikes`;
+            }
+            // A SELL target below stop + leftover + spread loses more than it wins by
+            // construction, whatever the win rate looks like. The floor is logged until
+            // boom_sell_target_floor is set to enforce.
+            const _leftover = Number(_hzRow?.leftover_mean
+                                     || (cfg as any)?.boom_leftover_units || _mean);
+            const _floorPct = ((_candFpt.slPct * _px) + _leftover
+                               + Number((cfg as any)?.boom_spread_units ?? 1.26)) / _px;
+            const _isDriftSell = (/^BOOM/i.test(_cand.symbol) && _cand.action === "SELL")
+                              || (/^CRASH/i.test(_cand.symbol) && _cand.action === "BUY");
+            if (_isDriftSell && _candFpt.tpPct < _floorPct) {
+              const _mode = String((cfg as any)?.boom_sell_target_floor || "log");
+              scanLog.push(`${_cand.symbol}: sell_target_below_floor${_mode === "enforce" ? "" : "_LOGONLY"} — ` +
+                           `tp ${(_candFpt.tpPct * 100).toFixed(3)}% < floor ${(_floorPct * 100).toFixed(3)}% ` +
+                           `(stop + leftover ${_leftover.toFixed(1)}u + spread)`);
+              if (_mode === "enforce") _tpPctOut = _floorPct;
+            }
+          }
+        }
+        if (_planNote) console.log(`📐 ${_mt5Sym} ${_cand.action}:${_planNote}`);
+
+        const _sigRow: Record<string, unknown> = {
           symbol: _mt5Sym, action: _cand.action, confidence: _cand.confidence, status: "pending",
-          sl_pct: _candFpt.slPct, tp_pct: _candFpt.tpPct, optimal_hold_mins: _holdMins,
+          sl_pct: _candFpt.slPct, tp_pct: _tpPctOut, optimal_hold_mins: _holdMins,
           expires_at: _expiresAt,
+          expected_result_after_spread: _expectedAfter,
           // Served to the EA as a size only when enforcing; otherwise a 0.18x evidence
           // cap on an empty history would shrink every trade for no measured reason.
           risk_mult: (_authEnforce && _authz) ? _authz.auth.size : null,
           p_edge:    _authz ? _authz.auth.p : null,
-        });
+        };
+        let { error: _e } = await supabase.from("mt5_signals").insert(_sigRow);
+        // If the column has not been added yet, the signal must still reach the EA. A
+        // missing log field is never a reason to stop trading.
+        if (_e && /expected_result_after_spread/.test(_e.message || "")) {
+          console.log(`⚠️  mt5_signals has no expected_result_after_spread column yet - writing the signal without it`);
+          delete _sigRow.expected_result_after_spread;
+          ({ error: _e } = await supabase.from("mt5_signals").insert(_sigRow));
+        }
         if (_e) console.log(`⚠️  MT5 signal write error (${_mt5Sym}): ${_e.message}`);
         else {
           _pendingBySymbol[_mt5Sym] = _nowIso;
