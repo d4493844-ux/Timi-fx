@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import json, os, asyncio, websockets
@@ -209,7 +210,11 @@ def main():
 
     # Upload to Supabase
     import urllib.request
-    svc = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBlZGJ1cGdqeGxjdW1pZHdva3RjIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3MjMyNzQ1MiwiZXhwIjoyMDg3OTAzNDUyfQ.Ktm6Hj88LIJubB-WSPEZEhDNQwpZ5Gyw7nH2IWJI0fo"
+    # service_role bypasses row level security on every table; read from the
+    # environment, never written down in a file that is in a public repo.
+    svc = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not svc:
+        raise SystemExit("SUPABASE_SERVICE_ROLE_KEY is not set. Export it, then run again.")
     hdrs = {"apikey":svc,"Authorization":f"Bearer {svc}",
             "Content-Type":"application/json","Prefer":"resolution=merge-duplicates"}
     payload = json.dumps([{

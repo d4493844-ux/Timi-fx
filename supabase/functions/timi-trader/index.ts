@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { authorise, type Authorisation } from "../_shared/bayes_size.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -1067,6 +1068,12 @@ function buildFeatures(candles1m: any[], candles5m: any[]): number[] {
 // States: 0=Uptrend 1=Downtrend 2=Ranging 3=HighVol
 // ─────────────────────────────────────────────
 let HMM_MODEL: any = null;
+// Warm-instance cache for the gradient-boosted models. Edge Function globals survive
+// while an instance stays warm, which is what makes this worth having at all.
+let ML_CACHE: Record<string, any> = {};
+let ML_CACHE_AT = 0;
+const ML_CACHE_TTL_MS = 30 * 60 * 1000;
+
 let SPECIALIST_MODELS: Record<string, any> = {};
 
 async function loadSpecialistModels(supabase: any): Promise<void> {
@@ -1444,63 +1451,115 @@ async function checkAIBrainPatterns(
 // completed trades and extracts win/loss patterns
 // ─────────────────────────────────────────────
 async function aiBrainLearn(supabase: any): Promise<void> {
+  // Learn each closed trade EXACTLY ONCE.
+  //
+  // The previous version re-read every win and loss from the last 24 hours on every
+  // cycle and incremented learned_rules again each time. The block threshold in
+  // checkAIBrainPatterns is loss_count >= 3 with a loss rate above 0.65, so a single
+  // real loss with no matching win in the window reached 3 losses in three cycles and
+  // blocked its own pattern - a rule built from one trade. At a three-minute cycle that
+  // is nine minutes from one loss to a standing block, and the count kept climbing for
+  // 24 hours after.
+  //
+  // Each source row now carries learned_at. Rows are stamped BEFORE the counts are
+  // applied: if the stamp succeeds and the count update then fails, one trade goes
+  // unlearned, which costs almost nothing. The reverse order risks counting a trade
+  // twice, which is the bug being fixed.
   try {
-    // Get trades completed in last 24 hours with a result
+    type Learn = { fp: string; symbol: string; action: string; isWin: boolean };
+    const batch: Learn[] = [];
+    const stampTC: string[] = [];
+    const stampTR: string[] = [];
+
+    // ── MT5 trades, from the condition log ──────────────────────────
+    // result_r is realised R measured against the position's own initial stop by the
+    // exit manager, so a win is R above the round-trip cost rather than above zero.
+    const { data: condRows } = await supabase
+      .from("trade_conditions")
+      .select("position_id, symbol, side, regime, brain_fingerprint, result_r, spread_at_entry")
+      .is("learned_at", null)
+      .not("closed_at", "is", null)
+      .not("result_r", "is", null)
+      .limit(200);
+
+    for (const t of (condRows || [])) {
+      const fp = t.brain_fingerprint && String(t.brain_fingerprint).length > 0
+        ? String(t.brain_fingerprint)
+        : `${t.symbol}|${t.side}|regime:${t.regime || "unknown"}`;
+      batch.push({ fp, symbol: t.symbol, action: t.side, isWin: Number(t.result_r) > 0 });
+      stampTC.push(String(t.position_id));
+    }
+
+    // ── Deriv API trades, from the trades table ─────────────────────
     const { data: recentTrades } = await supabase
       .from("trades")
-      .select("symbol, type, result, confidence, rsi, macd_hist, ema_stack, bb_position, stoch, patterns, session")
+      .select("id, symbol, type, result, confidence, rsi, macd_hist, ema_stack, bb_position, stoch, patterns, session")
       .in("result", ["win", "loss"])
-      .gte("created_at", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString())
+      .is("learned_at", null)
       .order("created_at", { ascending: false })
-      .limit(50);
+      .limit(200);
 
-    if (!recentTrades || recentTrades.length === 0) return;
-
-    for (const trade of recentTrades) {
+    for (const trade of (recentTrades || [])) {
+      stampTR.push(String(trade.id));
       if (!trade.rsi || !trade.session) continue;
-
-      // Rebuild fingerprint from stored trade data
       const rsiZone  = trade.rsi < 35 ? "oversold" : trade.rsi > 65 ? "overbought" : "neutral";
       const emaStack = trade.ema_stack === 1 ? "bull" : trade.ema_stack === -1 ? "bear" : "mixed";
       const bbZone   = trade.bb_position > 0.8 ? "top" : trade.bb_position < 0.2 ? "bottom" : "mid";
       const t5m      = trade.patterns?.includes("trend5m:1") ? "up" : trade.patterns?.includes("trend5m:-1") ? "down" : "flat";
       const regime   = trade.patterns?.match(/regime:(\w+)/)?.[1] || "unknown";
-      const fingerprint = `${trade.symbol}|${trade.type}|${rsiZone}|${emaStack}|${bbZone}|${t5m}|${regime}|${trade.session}`;
+      batch.push({
+        fp: `${trade.symbol}|${trade.type}|${rsiZone}|${emaStack}|${bbZone}|${t5m}|${regime}|${trade.session}`,
+        symbol: trade.symbol, action: trade.type, isWin: trade.result === "win",
+      });
+    }
 
-      const isWin  = trade.result === "win";
-      const update = isWin
-        ? { win_count: 1, rule_type: "win" }
-        : { loss_count: 1, rule_type: "loss" };
+    if (batch.length === 0) return;
 
-      // Upsert into learned_rules — increment counts
+    // ── stamp first ─────────────────────────────────────────────────
+    const stampedAt = new Date().toISOString();
+    if (stampTC.length > 0)
+      await supabase.from("trade_conditions").update({ learned_at: stampedAt }).in("position_id", stampTC);
+    if (stampTR.length > 0)
+      await supabase.from("trades").update({ learned_at: stampedAt }).in("id", stampTR);
+
+    // ── then apply, one write per fingerprint ───────────────────────
+    // Two trades of the same pattern in one batch must add 2, not 1, so the batch is
+    // folded by fingerprint before anything is written.
+    const agg = new Map<string, { symbol: string; action: string; w: number; l: number }>();
+    for (const b of batch) {
+      const cur = agg.get(b.fp) || { symbol: b.symbol, action: b.action, w: 0, l: 0 };
+      if (b.isWin) cur.w++; else cur.l++;
+      agg.set(b.fp, cur);
+    }
+
+    for (const [fp, a] of agg) {
       const { data: existing } = await supabase
         .from("learned_rules")
         .select("id, win_count, loss_count")
-        .eq("fingerprint", fingerprint)
-        .single();
+        .eq("fingerprint", fp)
+        .maybeSingle();
+
+      const w = (existing?.win_count  || 0) + a.w;
+      const l = (existing?.loss_count || 0) + a.l;
 
       if (existing) {
         await supabase.from("learned_rules").update({
-          win_count:  (existing.win_count  || 0) + (isWin ? 1 : 0),
-          loss_count: (existing.loss_count || 0) + (isWin ? 0 : 1),
-          rule_type:  (existing.loss_count || 0) + (isWin ? 0 : 1) > (existing.win_count || 0) + (isWin ? 1 : 0) ? "loss" : "win",
-          updated_at: new Date().toISOString(),
+          win_count: w, loss_count: l,
+          rule_type: l > w ? "loss" : "win",
+          updated_at: stampedAt,
         }).eq("id", existing.id);
       } else {
         await supabase.from("learned_rules").insert({
-          fingerprint,
-          symbol:     trade.symbol,
-          action:     trade.type,
-          win_count:  isWin ? 1 : 0,
-          loss_count: isWin ? 0 : 1,
-          rule_type:  isWin ? "win" : "loss",
-          updated_at: new Date().toISOString(),
+          fingerprint: fp, symbol: a.symbol, action: a.action,
+          win_count: w, loss_count: l,
+          rule_type: l > w ? "loss" : "win",
+          updated_at: stampedAt,
         });
       }
     }
-    console.log(`🧠 AI Brain learned from ${recentTrades.length} recent trades`);
+    console.log(`AI Brain learned ${batch.length} trades once each (${agg.size} patterns touched)`);
   } catch(e) {
-    console.log(`⚠️ AI Brain learn error (table may not exist yet): ${e}`);
+    console.log(`AI Brain learn error: ${e}`);
   }
 }
 
@@ -1567,18 +1626,55 @@ function confirmWithIndicators(features: number[], action: string, confidence: n
 // ─────────────────────────────────────────────
 // FETCH CANDLES
 // ─────────────────────────────────────────────
+// Deriv gateways, the one that answers this account first. ws.derivws.com and
+// ws.binaryws.com return 520 for it - verified directly, and the identical list fixed the
+// same silent failure in timi-analysis. This mattered more than it looks: every fetcher
+// below used to resolve [] on a dead socket, so the caller saw fewer than 60 candles,
+// logged "insufficient candles" and moved on. Nine of nine symbols failed that way on
+// every three-minute run with no error anywhere. The reason is now logged.
+const DERIV_GATEWAYS = [
+  "wss://api.derivws.com/trading/v1/options/ws/public",
+  "wss://ws.derivws.com/websockets/v3?app_id=1089",
+  "wss://ws.binaryws.com/websockets/v3?app_id=1089",
+];
+
+// One request across the gateways in order, trying the options-gateway shape
+// (underlying_symbol) and then the v3 shape. Returns the first non-error message, or null.
+async function derivWs(symbol: string, req: Record<string, unknown>,
+                       timeoutMs = 20000): Promise<any | null> {
+  const shapes = [{ ...req, ticks_history: symbol, underlying_symbol: symbol },
+                  { ...req, ticks_history: symbol }];
+  const errs: string[] = [];
+  for (const url of DERIV_GATEWAYS) {
+    for (const body of shapes) {
+      const out: any = await new Promise((resolve) => {
+        let ws: WebSocket;
+        try { ws = new WebSocket(url); } catch (_) { resolve({ __err: "ctor" }); return; }
+        const t = setTimeout(() => { try { ws.close(); } catch (_) {} resolve({ __err: "timeout" }); }, timeoutMs);
+        ws.onopen = () => ws.send(JSON.stringify(body));
+        ws.onmessage = (e: any) => {
+          clearTimeout(t); try { ws.close(); } catch (_) {}
+          try {
+            const d = JSON.parse(e.data);
+            resolve(d.error ? { __err: String(d.error.code || "api_error") } : d);
+          } catch (_) { resolve({ __err: "bad_json" }); }
+        };
+        ws.onerror = () => { clearTimeout(t); try { ws.close(); } catch (_) {} resolve({ __err: "socket" }); };
+      });
+      if (!out.__err) return out;
+      errs.push(`${new URL(url).host}:${out.__err}`);
+      // A socket that will not open is the host's problem, not the request shape's.
+      if (["socket", "timeout", "ctor"].includes(out.__err)) break;
+    }
+  }
+  console.log(`❌ derivWs ${symbol} ${JSON.stringify(req)} failed: ${errs.join(" | ")}`);
+  return null;
+}
+
 async function fetchCandles(symbol: string, granularity: number, count: number): Promise<any[]> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-    const timeout = setTimeout(() => { ws.close(); resolve([]); }, 20000);
-    ws.onopen = () => ws.send(JSON.stringify({ ticks_history: symbol, adjust_start_time: 1, count, end: "latest", granularity, style: "candles" }));
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.candles) { clearTimeout(timeout); ws.close(); resolve(d.candles); }
-      if (d.error)   { clearTimeout(timeout); ws.close(); resolve([]); }
-    };
-    ws.onerror = () => { clearTimeout(timeout); resolve([]); };
-  });
+  const d = await derivWs(symbol,
+    { adjust_start_time: 1, count, end: "latest", granularity, style: "candles" }, 20000);
+  return d?.candles ?? [];
 }
 
 // ─────────────────────────────────────────────
@@ -1587,40 +1683,16 @@ async function fetchCandles(symbol: string, granularity: number, count: number):
 // Used to count ticks since last spike event
 // ─────────────────────────────────────────────
 async function fetchTicks(symbol: string, count: number = 500, end: string | number = "latest"): Promise<any[]> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-    const timeout = setTimeout(() => { ws.close(); resolve([]); }, 25000);
-    ws.onopen = () => ws.send(JSON.stringify({
-      ticks_history: symbol,
-      adjust_start_time: 1,
-      count,
-      end,                 // "latest" or a Unix timestamp (for historical windows)
-      style: "ticks"
-    }));
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.history) { clearTimeout(timeout); ws.close(); resolve(d.history.prices || []); }
-      if (d.error)   { clearTimeout(timeout); ws.close(); resolve([]); }
-    };
-    ws.onerror = () => { clearTimeout(timeout); resolve([]); };
-  });
+  const d = await derivWs(symbol,
+    { adjust_start_time: 1, count, end, style: "ticks" }, 25000);
+  return d?.history?.prices ?? [];
 }
 
 // Also fetch ticks WITH their epoch times — needed to walk windows backward.
 async function fetchTicksWithTimes(symbol: string, count: number, end: string | number = "latest"): Promise<{prices:number[], times:number[]}> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-    const timeout = setTimeout(() => { ws.close(); resolve({prices:[],times:[]}); }, 25000);
-    ws.onopen = () => ws.send(JSON.stringify({
-      ticks_history: symbol, adjust_start_time: 1, count, end, style: "ticks"
-    }));
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      if (d.history) { clearTimeout(timeout); ws.close(); resolve({prices:d.history.prices||[], times:d.history.times||[]}); }
-      if (d.error)   { clearTimeout(timeout); ws.close(); resolve({prices:[],times:[]}); }
-    };
-    ws.onerror = () => { clearTimeout(timeout); resolve({prices:[],times:[]}); };
-  });
+  const d = await derivWs(symbol,
+    { adjust_start_time: 1, count, end, style: "ticks" }, 25000);
+  return { prices: d?.history?.prices ?? [], times: d?.history?.times ?? [] };
 }
 
 // ─────────────────────────────────────────────
@@ -1726,54 +1798,180 @@ function hawkesIntensity(
   return mu + alpha * excitation;
 }
 
-function detectLastSpike(ticks: number[], isBoom: boolean): number {
-  // Detect where the last spike occurred in tick history
-  // Boom spike: single tick with abnormally large upward move
-  // Crash spike: single tick with abnormally large downward move
-  if (ticks.length < 10) return ticks.length; // no data → assume far back
+const SPIKE_LOOKBACK = 3000;   // was 600, which could not see one average gap
 
-  const diffs = ticks.slice(1).map((t, i) => t - ticks[i]);
-  const meanAbs = diffs.reduce((s, d) => s + Math.abs(d), 0) / diffs.length;
-  const spikeThreshold = meanAbs * 8; // spike = 8× normal move
+// The measured spike hazard, written by research/analysis_checker/boom_entry_exit.py.
+// Until that script has run there is no row, and with no row the gates can only log -
+// which is the right default, because the belief they encode is exactly what it measures.
+type HazardRow = {
+  symbol: string; age_bucket: string; p_spike_180: number | null;
+  p_spike_498: number | null; n_gaps: number | null; cv: number | null;
+  nbu_p: number | null; verdict: string | null;
+  mean_spike: number | null; leftover_mean: number | null;
+};
+const HAZARD_CACHE: { at: number; rows: HazardRow[] } = { at: 0, rows: [] };
+const HAZARD_TTL_MS = 30 * 60 * 1000;
 
-  // Scan backwards for last spike
+async function loadHazard(sb: any): Promise<HazardRow[]> {
+  if (Date.now() - HAZARD_CACHE.at < HAZARD_TTL_MS) return HAZARD_CACHE.rows;
+  try {
+    const { data } = await sb.from("spike_hazard").select("*");
+    HAZARD_CACHE.rows = (data || []) as HazardRow[];
+    HAZARD_CACHE.at = Date.now();
+  } catch (_e) {
+    HAZARD_CACHE.rows = [];
+    HAZARD_CACHE.at = Date.now();
+  }
+  return HAZARD_CACHE.rows;
+}
+
+// The measured plan table, written by boom_entry_exit.py: win chance, average win,
+// average loss and average minutes for each stop and target, in average spikes.
+type PlanRow = {
+  symbol: string; side: string; stop_spikes: number; target_spikes: number;
+  win_chance: number | null; avg_win: number | null; avg_loss: number | null;
+  avg_minutes: number | null;
+};
+const PLAN_CACHE: { at: number; rows: PlanRow[] } = { at: 0, rows: [] };
+
+async function loadPlanTable(sb: any): Promise<PlanRow[]> {
+  if (Date.now() - PLAN_CACHE.at < HAZARD_TTL_MS) return PLAN_CACHE.rows;
+  try {
+    const { data } = await sb.from("boom_plan_table").select("*");
+    PLAN_CACHE.rows = (data || []) as PlanRow[];
+    PLAN_CACHE.at = Date.now();
+  } catch (_e) {
+    PLAN_CACHE.rows = [];
+    PLAN_CACHE.at = Date.now();
+  }
+  return PLAN_CACHE.rows;
+}
+
+// What this plan is really expected to return, after costs.
+//
+// winProb is computed as target / (target + stop), which is the formula for a price
+// that walks without jumping. It treats every loss as the size of the stop. On Boom a
+// spike carries PAST the stop by about one more whole spike, so a SELL that the formula
+// calls a 62% winner only breaks even at 72%. Where the plan table has a measured row
+// for this stop and target, the real numbers replace the formula.
+function expectedAfterSpread(rows: PlanRow[], symbol: string, side: string,
+                             stopSpikes: number, targetSpikes: number): {
+  win_chance: number; avg_win: number; avg_loss: number; expected: number;
+  source: string } | null {
+  // boom_plan_table rows are in AVERAGE SPIKES and already AFTER the spread: the
+  // research script charges the round trip inside each simulated trade. So nothing is
+  // subtracted here - doing it again would count the spread twice. avg_loss is negative.
+  const mine = rows.filter(r => symKey(r.symbol) === symKey(symbol) && r.side === side);
+  if (mine.length === 0) return null;
+  let best: PlanRow | null = null;
+  let bestD = Infinity;
+  for (const r of mine) {
+    const d = Math.abs(r.stop_spikes - stopSpikes) + Math.abs(r.target_spikes - targetSpikes);
+    if (d < bestD) { bestD = d; best = r; }
+  }
+  // A plan far outside the measured grid has no honest row to borrow from.
+  if (!best || best.win_chance === null || bestD > 0.5) return null;
+  const w = best.win_chance;
+  const aw = best.avg_win ?? 0;
+  const al = best.avg_loss ?? 0;
+  return { win_chance: w, avg_win: aw, avg_loss: al,
+           expected: w * aw + (1 - w) * al, source: "boom_plan_table" };
+}
+
+// "BOOM500", "Boom 500 Index" and "boom500" all name the same instrument. The research
+// script and the scan use different names, so every table lookup compares through this.
+function symKey(s: string): string {
+  return String(s || "").toUpperCase().replace(/INDEX/g, "").replace(/[^A-Z0-9]/g, "");
+}
+
+function ageBucketName(ticksSinceSpike: number): string {
+  if (ticksSinceSpike < 100) return "0-100";
+  if (ticksSinceSpike < 250) return "100-250";
+  if (ticksSinceSpike < 400) return "250-400";
+  return "400-plus";
+}
+
+// The chance of a spike over this plan's hold, for this age, as measured. Returns null
+// when the research has not run or did not find memory, and null means "do not gate".
+function measuredSpikeChance(rows: HazardRow[], symbol: string,
+                             ticksSinceSpike: number | null,
+                             holdTicks: number): number | null {
+  if (ticksSinceSpike === null) return null;
+  const mine = rows.filter(r => symKey(r.symbol) === symKey(symbol));
+  if (mine.length === 0) return null;
+  if (!mine.some(r => r.verdict === "rising")) return null;
+  const row = mine.find(r => r.age_bucket === ageBucketName(ticksSinceSpike));
+  if (!row) return null;
+  const v = holdTicks >= 340 ? row.p_spike_498 : row.p_spike_180;
+  return typeof v === "number" && isFinite(v) ? v : null;
+}
+
+// Ticks since the last spike, or null when none was found in the window.
+//
+// Two changes. The window was 600 ticks against an average gap of 489, so about three
+// scans in ten contained no spike at all - and the old version then returned
+// ticks.length, which the gates read as "very overdue". Every one of those scans
+// blocked a SELL and passed a BUY on the strength of not having looked far enough back.
+// It now returns null, and null is NOT overdue; it is unknown.
+//
+// The threshold is the MEDIAN absolute move rather than the mean, times 5 rather than
+// 8, which is the rule the exit manager already uses. The mean is dragged up by the
+// very spikes being looked for, so a mean-based threshold rises after a big spike and
+// misses the next smaller one.
+function detectLastSpike(ticks: number[], isBoom: boolean): number | null {
+  if (ticks.length < 20) return null;
+
+  const win = ticks.slice(-SPIKE_LOOKBACK);
+  const diffs = win.slice(1).map((t, i) => t - win[i]);
+  if (diffs.length < 10) return null;
+
+  const absSorted = diffs.map(Math.abs).sort((a, b) => a - b);
+  const mid = absSorted.length >> 1;
+  const median = absSorted.length % 2
+    ? absSorted[mid]
+    : 0.5 * (absSorted[mid - 1] + absSorted[mid]);
+  if (!(median > 0)) return null;
+  const spikeThreshold = median * 5;
+
   for (let i = diffs.length - 1; i >= 0; i--) {
     const isSpikeMove = isBoom ? diffs[i] > spikeThreshold : diffs[i] < -spikeThreshold;
-    if (isSpikeMove) {
-      return diffs.length - i; // ticks since last spike
-    }
+    if (isSpikeMove) return diffs.length - i;
   }
-  return ticks.length; // no spike found → all ticks elapsed
+  return null;                     // age unknown, which is not the same as overdue
 }
 
 function poissonSpikeProbability(
   symbol: string,
-  ticksSinceLastSpike: number,
+  ticksSinceLastSpike: number | null,
   lookAheadTicks: number = 50
-): { probability: number; overdue: boolean; overdueRatio: number; verdict: string } {
+): { probability: number; overdue: boolean; overdueRatio: number | null; verdict: string } {
   const avgTicks = BOOM_CRASH_AVG_TICKS[symbol] || 1000;
 
-  // Base Poisson probability (memoryless)
-  const baseProbability = 1 - Math.exp(-lookAheadTicks / avgTicks);
+  // The memoryless chance, and nothing on top of it.
+  //
+  // The old version multiplied this by up to 3x when the spike looked overdue, on the
+  // belief that the generator "catches up to its average". That belief has never been
+  // tested on enough data to tell it from luck: the reading it came from was about 20
+  // spike gaps, and 20 gaps from a clock with no memory at all land anywhere from 0.67
+  // to 1.26 on the same measure. The boost is gone. When the research script settles
+  // the question on 200+ gaps, the measured chance by age comes from spike_hazard,
+  // where it can be read rather than assumed.
+  const probability = 1 - Math.exp(-lookAheadTicks / avgTicks);
 
-  // Overdue ratio: how many "expected intervals" have elapsed
-  const overdueRatio = ticksSinceLastSpike / avgTicks;
-  const overdue = overdueRatio > 0.85; // 85% of average elapsed = getting close
+  const overdueRatio = ticksSinceLastSpike === null
+    ? null
+    : ticksSinceLastSpike / avgTicks;
+  const overdue = overdueRatio !== null && overdueRatio > 0.85;
 
-  // Overdue boost: pseudo-RNG tends to catch up to its average
-  // Empirically tested: boost caps at 3× base probability
-  const overdueMultiplier = overdue
-    ? 1 + Math.min(overdueRatio - 0.85, 1.5) * 2
-    : 1.0;
-
-  const probability = Math.min(baseProbability * overdueMultiplier, 0.95);
-
-  // Minimum threshold for trade entry: 8% chance of spike in next 50 ticks
-  // This eliminates entries when we're at tick 10/1000 (just had a spike)
+  // The 8% floor is kept for the log only. On BOOM500 the memoryless chance over 50
+  // ticks is 9.7%, above the floor, so this gate could never block a Boom 500 signal -
+  // it has been dead code acting as a safety rail.
   const minThreshold = 0.08;
-  const verdict = probability >= minThreshold
-    ? `✅ spike_prob=${(probability*100).toFixed(1)}% (overdue:${overdue}, ratio:${overdueRatio.toFixed(2)})`
-    : `❌ too_early spike_prob=${(probability*100).toFixed(1)}% (${ticksSinceLastSpike}/${avgTicks} ticks elapsed)`;
+  const verdict = ticksSinceLastSpike === null
+    ? `spike_age=unknown (no spike within ${SPIKE_LOOKBACK} ticks) spike_prob=${(probability*100).toFixed(1)}%`
+    : probability >= minThreshold
+      ? `spike_prob=${(probability*100).toFixed(1)}% (ratio:${overdueRatio!.toFixed(2)}, no boost)`
+      : `spike_prob=${(probability*100).toFixed(1)}% below ${minThreshold} (logged only, never blocks)`;
 
   return { probability, overdue, overdueRatio, verdict };
 }
@@ -2441,10 +2639,31 @@ async function getDerivWsUrl(token: string, accountId: string): Promise<string |
 
 // Resolve the authenticated WS URL for trading (real account by default)
 // useDemo=true routes to demo account for testing
-async function getTradingWsUrl(token: string, useDemo: boolean = false): Promise<string | null> {
+// Which Deriv account every trade and every reconciliation lookup runs against.
+//
+// One PAT covers both the real and the demo account - Deriv's /accounts endpoint returns
+// them side by side with an account_type of "real" or "demo", so there is no separate demo
+// token to swap in. The account is chosen in code, and it was chosen as "real" at every
+// call site. This is now a single switch, and it fails SAFE: only the literal string
+// "false" selects the real account. Unset, misspelt, empty - all of those route to demo,
+// because the cost of this defaulting the wrong way is real money and the cost of the
+// other direction is a demo trade.
+function useDemoAccount(): boolean {
+  return (Deno.env.get("TIMI_USE_DEMO") ?? "true").trim().toLowerCase() !== "false";
+}
+
+// The useDemo argument is deliberately ignored. Both call sites passed `false` outright,
+// so honouring it would let a caller route live money past the switch above.
+async function getTradingWsUrl(token: string, _useDemoIgnored: boolean = false): Promise<string | null> {
+  const useDemo = useDemoAccount();
   const accts = await getDerivAccounts(token);
   if (!accts) return null;
   const acctId = useDemo ? accts.demo : accts.real;
+  console.log(`🎯 Deriv account selected: ${useDemo ? "DEMO" : "REAL"} (${acctId})`);
+  if (!acctId) {
+    console.log(`❌ no ${useDemo ? "demo" : "real"} account on this token`);
+    return null;
+  }
   if (!acctId) {
     console.log(`❌ No ${useDemo ? "demo" : "real"} account found`);
     return null;
@@ -2454,7 +2673,7 @@ async function getTradingWsUrl(token: string, useDemo: boolean = false): Promise
 
 
 async function placeTrade(token: string, symbol: string, action: string, stake: number, confidence: number = 65, dynMultiplier: number = 100, fptTpPct: number = 0, fptSlPct: number = 0, holdMins: number = 5) {
-  // NEW DERIV API: get authenticated WS URL via OTP (real account)
+  // Authenticated WS URL via OTP. The account comes from useDemoAccount(), not from here.
   const wsUrl = await getTradingWsUrl(token, false);
   if (!wsUrl) {
     console.log(`❌ placeTrade: could not get authenticated WS URL`);
@@ -2716,6 +2935,81 @@ function monteCarloStake(
   return { stake: finalStake, riskOfRuin, expectedGrowth, recommendation };
 }
 
+// Round-trip spread as a fraction of price, per instrument. Boom 500's figure is
+// measured (1.26 points at ~6500); the rest are estimates. Only the ratio spread/stop
+// matters, so an estimate wrong by a factor of two moves cost_r by the same factor.
+const SPREAD_PCT: Record<string, number> = {
+  BOOM500: 0.000194, BOOM1000: 0.000194, BOOM300N: 0.000194,
+  CRASH500: 0.000194, CRASH1000: 0.000194, CRASH300N: 0.000194,
+  frxEURUSD: 0.000010, frxUSDJPY: 0.000013, frxGBPUSD: 0.000015,
+  frxXAUUSD: 0.000130,
+};
+const SPREAD_PCT_DEFAULT = 0.000200;
+
+// The authorisation threshold: two spreads over the stop distance. Not zero - an
+// expectancy above zero but below the round trip is a forecast that cannot be banked.
+function costInR(derivSymbol: string, slPct: number): number {
+  const sp = SPREAD_PCT[derivSymbol] ?? SPREAD_PCT_DEFAULT;
+  if (!(slPct > 0)) return 0.25;                 // unknown stop: assume it is expensive
+  return (2 * sp) / slPct;
+}
+
+// Trade authorisation for one symbol and ONE SIDE.
+//
+// Keyed per side on purpose: on a spike instrument the two sides are not mirror images
+// - one is gapped into profit and the other gapped through its stop - so pooling them
+// averages away the only thing that tells them apart. getRecentPerformance below pools
+// everything, which is right for a global growth estimate and wrong for this.
+//
+// mt5_fills first, because result_r there is realised R measured by the exit manager
+// against the position's own initial stop. trades.pnl/stake is only a proxy for R and
+// covers the Deriv API path, not MT5, so it is the fallback.
+async function authoriseSignal(
+  supabase: any, derivSymbol: string, mt5Symbol: string, action: string, slPct: number,
+): Promise<{ auth: Authorisation; costR: number; src: string } | null> {
+  const costR = costInR(derivSymbol, slPct);
+  try {
+    const obs: number[] = [];
+    let src = "none";
+    const { data: fills } = await supabase
+      .from("mt5_fills")
+      .select("result_r")
+      .eq("symbol", mt5Symbol)
+      .eq("side", action.toUpperCase())
+      .not("result_r", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(200);
+    for (const f of (fills || [])) {
+      const r = Number(f.result_r);
+      if (isFinite(r)) obs.push(r);
+    }
+    if (obs.length > 0) src = `mt5_fills(${obs.length})`;
+    else {
+      const { data } = await supabase
+        .from("trades")
+        .select("pnl, stake")
+        .eq("symbol", derivSymbol)
+        .eq("type", action)
+        .in("result", ["win", "loss"])
+        .order("created_at", { ascending: false })
+        .limit(100);
+      for (const t of (data || [])) {
+        const stake = Number(t.stake), pnl = Number(t.pnl);
+        if (isFinite(stake) && stake > 0 && isFinite(pnl)) obs.push(pnl / stake);
+      }
+      if (obs.length > 0) src = `trades(${obs.length})`;
+    }
+    // Prior centred at zero: nothing measured on this system has justified assuming a
+    // setup works before its own trades say so. s0 = 0.25R is wide enough that ~30
+    // trades dominate it and narrow enough that one lucky trade does not.
+    const auth = authorise(0.0, 0.25, obs, 1.0, costR, 1.0);
+    return { auth, costR, src };
+  } catch (ex) {
+    console.log(`⚠️  authorisation lookup failed (${derivSymbol} ${action}): ${ex}`);
+    return null;
+  }
+}
+
 // Get recent win rate and avg payout from trades table
 async function getRecentPerformance(supabase: any): Promise<{ winRate: number; avgWinPct: number; avgLossPct: number; _tradeCount: number }> {
   try {
@@ -2792,9 +3086,18 @@ function firstPassageTime(
   // Use known vol for synthetics, GARCH for everything else
   const baseVol = KNOWN_VOL[symbol] || Math.max(garchVol, 0.001);
 
-  // Session-adjusted volatility — London/NY overlap has higher vol
+  // Session-adjusted volatility — but only where sessions exist.
+  //
+  // Deriv runs the synthetic indices from a random number generator at the same
+  // settings around the clock. There is no London open on Boom 500. Raising the stop
+  // and target 30% between 12:00 and 16:00 UTC and cutting them 30% at night moved
+  // every plan on those symbols by the hour for no reason in the price, so the same
+  // signal got a different plan depending on when it arrived.
+  const _synthetic = /^(BOOM|CRASH|R_|1HZ|JD|stpRNG|RDBEAR|RDBULL)/i.test(symbol)
+                     || /^(step|range)/i.test(symbol);
   const h = new Date().getUTCHours();
-  const sessionMult = (h >= 12 && h < 16) ? 1.3  // overlap — high vol
+  const sessionMult = _synthetic ? 1.0
+                    : (h >= 12 && h < 16) ? 1.3  // overlap — high vol
                     : (h >= 7  && h < 21) ? 1.0  // active session
                     : 0.7;                         // off hours — low vol
   const adjVol = baseVol * sessionMult;
@@ -2882,7 +3185,13 @@ function firstPassageTime(
   const rawSlPct = Math.min(finalTpPct * slMult, 0.90);
   const slPct = rawSlPct;
 
-  // Calculate actual win probability
+  // Calculate actual win probability.
+  //
+  // For Boom and Crash this number is wrong and the server knows it: it assumes the
+  // loss equals the stop, when a spike carries past the stop by about one more spike.
+  // The honest figure comes from boom_plan_table in expectedAfterSpread() and is
+  // attached to the signal as expected_result_after_spread; this stays as the fallback
+  // for symbols with no measured row, and for everything that does not jump.
   const winProb = finalTpPct / (finalTpPct + slPct);
 
   // tpMultiplier = TP as fraction of stake (for contract_update)
@@ -5714,7 +6023,11 @@ async function handleRequest(req: Request): Promise<Response> {
       if (dAcctResp.ok) {
         const dAcctData = await dAcctResp.json();
         const dAccounts = dAcctData.data || [];
-        const dRealAcct = dAccounts.find((a: any) => a.account_type === "real");
+        // Size the capital gate on the account that will actually be traded. Reading the
+        // real balance while placing demo trades sizes every stake against money that is
+        // not at risk, and the reverse understates it.
+        const _wantType = useDemoAccount() ? "demo" : "real";
+        const dRealAcct = dAccounts.find((a: any) => a.account_type === _wantType);
         const dRealBalance = dRealAcct ? parseFloat(dRealAcct.balance) : 0;
         if (dRealBalance > 0 && Math.abs(dRealBalance - dbal) > 0.01) {
           dbal = dRealBalance;
@@ -5726,7 +6039,8 @@ async function handleRequest(req: Request): Promise<Response> {
       }
     } catch (e) { console.log(`⚠️ daily_run balance sync failed, using cache: $${dbal}`); }
     const origin = "https://pedbupgjxlcumidwoktc.supabase.co/functions/v1/timi-trader";
-    const auth = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBlZGJ1cGdqeGxjdW1pZHdva3RjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzIzMjc0NTIsImV4cCI6MjA4NzkwMzQ1Mn0.lscyzf9JN82ZihHLD0VC4broyMMfm7WL9MIvXRmwZG8";
+    // Read from the environment, not written into a file that is in a public repo.
+    const auth = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
     async function getSignal(action){
       try {
         const r = await fetch(`${origin}?action=${action}`, { headers: { apikey: auth, Authorization: `Bearer ${auth}` } });
@@ -5901,18 +6215,18 @@ async function handleRequest(req: Request): Promise<Response> {
       "cryLINKUSD":"LINKUSD","cryTRXUSD":"TRXUSD",
       "BOOM1000":"Boom 1000 Index","CRASH1000":"Crash 1000 Index","JD100":"Jump 100 Index",
     };
-    // Capital gate — how many rows are ACTUALLY still pending right now
-    // (status-filtered; a closed/expired row isn't consuming margin), AND
-    // created within the last 2 hours — a stale pending row from when the
-    // EA was offline shouldn't permanently jam the gate.
+    // Capital gate — status='pending' and not yet expired, matching the feed.
     let _dailyPendingTotal = 0;
     try {
+      // Same fix as the intraday engine: expires_at, not a fixed age window.
+      const _dailyNowIso = new Date().toISOString();
       const { data: _dailyPendingRows } = await sb.from("mt5_signals")
-        .select("symbol, created_at").eq("status", "pending");
-      _dailyPendingTotal = (_dailyPendingRows || []).filter((r: any) => {
-        const ageMinutes = (Date.now() - new Date(r.created_at).getTime()) / 60000;
-        return ageMinutes < 120;
-      }).length;
+        .select("symbol, created_at").eq("status", "pending").gt("expires_at", _dailyNowIso);
+      _dailyPendingTotal = (_dailyPendingRows || []).length;
+      try {
+        await sb.from("mt5_signals").update({ status: "expired" })
+          .eq("status", "pending").lte("expires_at", _dailyNowIso);
+      } catch (ex) { console.log(`⚠️  daily_run expired-signal sweep failed: ${ex}`); }
     } catch (ex) { console.log(`⚠️  daily_run MT5 pending-count lookup failed: ${ex}`); }
     // Dedup — status-AGNOSTIC and time-windowed (was a plain Set keyed only
     // on status='pending' with no age check at all). The MT5 EA can flip a
@@ -6091,8 +6405,9 @@ async function handleRequest(req: Request): Promise<Response> {
     if (acctResp.ok) {
       const acctData = await acctResp.json();
       const accounts = acctData.data || [];
-      // Use the real account balance
-      const realAcct = accounts.find((a: any) => a.account_type === "real");
+      // The balance of the account actually being traded, not always the real one.
+      const _wantType2 = useDemoAccount() ? "demo" : "real";
+      const realAcct = accounts.find((a: any) => a.account_type === _wantType2);
       const realBalance = realAcct ? parseFloat(realAcct.balance) : 0;
       if (realBalance > 0 && Math.abs(realBalance - balance) > 0.01) {
         balance = realBalance;
@@ -6180,14 +6495,44 @@ async function handleRequest(req: Request): Promise<Response> {
   // Fix 5: Update open trade results so AI Brain has real win/loss data
   await updateOpenTradeResults(supabase, token);
 
-  // Load ML models
-  const { data: mlRows } = await supabase.from("ml_models").select("symbol, model_json, win_rate");
+  // Load ML models.
+  //
+  // This used to be an unfiltered, uncached `select("symbol, model_json, win_rate")`
+  // on every intraday cycle. The cron runs this engine every 3 minutes, so that is
+  // 480 full downloads a day of every serialised tree model in the table, including
+  // models for symbols this cycle is not scanning. On a 5 GB monthly egress budget
+  // that single line was the budget.
+  //
+  // Two changes: ask only for the symbols actually being scanned, and keep a warm
+  // cache so a reused instance does not refetch. The TTL is there because
+  // timi-retrain rewrites these rows on its own schedule and a cycle running on a
+  // half-hour-old model is fine; a cycle that costs 300 MB a day is not.
+  // cfg.symbols is the list this cycle will actually scan. Downstream, ML_MODELS is
+  // intersected with it anyway ("INTERSECTION only" below), so filtering here changes
+  // nothing about which symbols trade - only how much is pulled over the wire.
+  const _mlWant: string[] = Array.from(new Set(
+    ((cfg.symbols as any[]) || []).map((x: any) => String(x)).filter((x: string) => x.length > 0)));
+  const _mlNow = Date.now();
+  if (_mlNow - ML_CACHE_AT > ML_CACHE_TTL_MS) { ML_CACHE = {}; ML_CACHE_AT = _mlNow; }
+  const _mlMissing = _mlWant.filter((x) => !(x in ML_CACHE));
+  let mlRows: any[] = [];
+  if (_mlMissing.length > 0) {
+    const q = await supabase.from("ml_models")
+      .select("symbol, model_json, win_rate").in("symbol", _mlMissing);
+    mlRows = q.data || [];
+    console.log(`🧠 ml_models fetched ${mlRows.length} of ${_mlWant.length} ` +
+                `(${_mlWant.length - _mlMissing.length} served from cache)`);
+  } else if (_mlWant.length > 0) {
+    console.log(`🧠 ml_models all ${_mlWant.length} served from cache, no egress`);
+  }
   const ML_MODELS: Record<string, any> = {};
-  for (const row of (mlRows || [])) {
+  for (const k of Object.keys(ML_CACHE)) if (_mlWant.includes(k)) ML_MODELS[k] = ML_CACHE[k];
+  for (const row of mlRows) {
     try {
       const mj = typeof row.model_json === "string" ? JSON.parse(row.model_json) : row.model_json;
       if (mj?.main_trees && mj?.meta_trees) {
         ML_MODELS[row.symbol] = mj;
+        ML_CACHE[row.symbol]  = mj;
         console.log(`✅ ${row.symbol}: ${mj.main_trees.length} main + ${mj.meta_trees.length} meta trees`);
       }
     } catch(e) { console.log(`❌ ${row.symbol}: parse error ${e}`); }
@@ -6313,7 +6658,11 @@ async function handleRequest(req: Request): Promise<Response> {
 
       // Fetch candles
       const [c1m, c5m] = await Promise.all([fetchCandles(symbol, 60, 200), fetchCandles(symbol, 300, 100)]);
-      if (c1m.length < 60) { scanLog.push(`${symbol}: insufficient candles`); continue; }
+      if (c1m.length < 60) {
+        // Distinguish "the feed gave us nothing" from "this symbol is genuinely thin".
+        scanLog.push(`${symbol}: ${c1m.length === 0 ? "no candles from any gateway" : `only ${c1m.length} candles`}`);
+        continue;
+      }
 
       // ── STEP 2: HMM + OGD Ensemble Regime Detection ──
       // TRUE HMM Viterbi → then OGD ensemble combines with rules + momentum
@@ -6393,18 +6742,25 @@ async function handleRequest(req: Request): Promise<Response> {
       if (isSpikeSym) {
         try {
           const isBoom   = symbol.startsWith("BOOM");
-          const rawTicks = await fetchTicks(symbol, 600);
+          // The spike age needs SPIKE_LOOKBACK ticks (600 could not see one average gap
+          // three scans in ten). Everything else below was tuned on 600 ticks and keeps
+          // exactly that view, so its behaviour does not change.
+          const longTicks = await fetchTicks(symbol, SPIKE_LOOKBACK);
+          const rawTicks  = longTicks.slice(-600);
+          if (longTicks.length) (globalThis as any)[`${symbol}_last_price`] = Number(longTicks[longTicks.length - 1]);
 
           if (rawTicks.length >= 50) {
             // PHASE 1: Poisson Inter-Spike Arrival Time
-            const ticksSinceSpike = detectLastSpike(rawTicks, isBoom);
+            const ticksSinceSpike = detectLastSpike(longTicks, isBoom);
             const poissonResult   = poissonSpikeProbability(symbol, ticksSinceSpike, 50);
 
             console.log(`📊 ${symbol} Poisson: ${poissonResult.verdict} | ticks_since_spike=${ticksSinceSpike}`);
 
+            // Logged only. Without the overdue boost the 50-tick chance is fixed per index:
+            // 9.7% on Boom 500 but 7.2% on Crash 500, 6.7% on Crash 1000 and 6.1% on
+            // Boom 1000. A blocking 8% floor would shut those three out for good.
             if (poissonResult.probability < 0.08) {
-              scanLog.push(`${symbol}: poisson_blocked — ${poissonResult.verdict}`);
-              continue; // too early — spike just happened or not due yet
+              scanLog.push(`${symbol}: poisson_low_LOGONLY — ${poissonResult.verdict}`);
             }
 
             // PHASE 2: Topological pre-spike pattern
@@ -6421,8 +6777,7 @@ async function handleRequest(req: Request): Promise<Response> {
             const lowConviction = poissonResult.probability < 0.06;
 
             if (lowConviction) {
-              scanLog.push(`${symbol}: poisson_too_low — prob=${(poissonResult.probability*100).toFixed(1)}% < 6%`);
-              continue;
+              scanLog.push(`${symbol}: poisson_too_low_LOGONLY — prob=${(poissonResult.probability*100).toFixed(1)}% < 6%`);
             }
 
             // Attach spike metadata to signal for confidence adjustment
@@ -6542,7 +6897,47 @@ async function handleRequest(req: Request): Promise<Response> {
         // does NOT need this gate — it keeps the loose entry.
         {
           const _sm = (globalThis as any)[`${symbol}_spike_meta`];
-          if (_sm && typeof _sm.overdueRatio === "number") {
+          // ── entry gates, now measurement-driven ────────────────────────
+          // Mode comes from bot_config.boom_entry_gate_mode and defaults to "log".
+          // In "log" mode nothing here refuses a signal; it records what it would have
+          // done. The gates below encode the belief that the spike clock has memory,
+          // and until boom_entry_exit.py settles that on 200+ gaps, throwing away about
+          // half the SELL signals on the strength of ~20 gaps is the larger risk.
+          const _gateMode = String((cfg as any)?.boom_entry_gate_mode || "log");
+          const _enforce  = _gateMode === "enforce";
+          const _hazRows  = await loadHazard(supabase);
+          const _ageTicks: number | null =
+            (_sm && typeof _sm.ticksSinceSpike === "number") ? _sm.ticksSinceSpike
+            : (_sm && typeof _sm.overdueRatio === "number")
+              ? Math.round(_sm.overdueRatio * (BOOM_CRASH_AVG_TICKS[symbol] || 1000))
+              : null;
+          const _holdTicks = Math.round((sig.optimalHoldMins || 5) * 60);
+          const _measured  = measuredSpikeChance(_hazRows, symbol, _ageTicks, _holdTicks);
+
+          if (_measured !== null) {
+            // Memory was confirmed: gate on the measured chance for this age, not on a
+            // fixed ratio. A drift SELL is refused when a spike is too likely over its
+            // hold; a capture BUY is refused when it is not likely enough.
+            const _isDriftM =
+              (symbol.startsWith("BOOM")  && sig.action === "SELL") ||
+              (symbol.startsWith("CRASH") && sig.action === "BUY");
+            const _sellMax = Number((cfg as any)?.boom_sell_spike_max ?? 0.45);
+            const _buyMin  = Number((cfg as any)?.boom_buy_spike_min ?? 0.55);
+            if (_isDriftM && _measured > _sellMax) {
+              scanLog.push(`${symbol}: measured_spike_block${_enforce ? "" : "_LOGONLY"} — ${sig.action}, p(spike over hold)=${(_measured*100).toFixed(0)}% > ${(_sellMax*100).toFixed(0)}%`);
+              if (_enforce) continue;
+            } else if (!_isDriftM && _measured < _buyMin) {
+              scanLog.push(`${symbol}: measured_capture_block${_enforce ? "" : "_LOGONLY"} — ${sig.action}, p(spike over hold)=${(_measured*100).toFixed(0)}% < ${(_buyMin*100).toFixed(0)}%`);
+              if (_enforce) continue;
+            }
+          } else if (_sm && _ageTicks === null) {
+            // No spike inside the lookback. Age is UNKNOWN, and unknown is not overdue:
+            // the old code reported the window length here and every such scan blocked
+            // a SELL and passed a BUY for no reason in the price.
+            scanLog.push(`${symbol}: spike_age_unknown — no spike within ${SPIKE_LOOKBACK} ticks, no gate applied`);
+          }
+
+          if (_sm && typeof _sm.overdueRatio === "number" && _measured === null) {
             const _isCapture =
               (symbol.startsWith("BOOM")  && sig.action === "BUY") ||
               (symbol.startsWith("CRASH") && sig.action === "SELL");
@@ -6556,8 +6951,8 @@ async function handleRequest(req: Request): Promise<Response> {
             const _overdueEnough = _sm.overdueRatio >= _GATE;
             const _burstForming  = (_sm.compressionScore || 0) > 0.30;
             if (_isCapture && !_overdueEnough && !_burstForming) {
-              scanLog.push(`${symbol}: spike_capture_blocked — ${sig.action} (ratio ${_sm.overdueRatio.toFixed(2)}<${_GATE}, compress ${((_sm.compressionScore||0)*100).toFixed(0)}%) — not due, no burst`);
-              continue;
+              scanLog.push(`${symbol}: spike_capture_blocked${_enforce ? "" : "_LOGONLY"} — ${sig.action} (ratio ${_sm.overdueRatio.toFixed(2)}<${_GATE}, compress ${((_sm.compressionScore||0)*100).toFixed(0)}%) — not due, no burst`);
+              if (_enforce) continue;
             }
 
             // ── SELL DANGER-GATE (Lever 1, measured) ───────────────────────
@@ -6573,8 +6968,8 @@ async function handleRequest(req: Request): Promise<Response> {
               (symbol.startsWith("CRASH") && sig.action === "BUY");
             const _DANGER = 0.70;
             if (_isDrift && _sm.overdueRatio >= _DANGER) {
-              scanLog.push(`${symbol}: drift_danger_block — ${sig.action} refused, spike likely (overdueRatio ${_sm.overdueRatio.toFixed(2)} >= ${_DANGER}, rising hazard zone)`);
-              continue;
+              scanLog.push(`${symbol}: drift_danger_block${_enforce ? "" : "_LOGONLY"} — ${sig.action}, overdueRatio ${_sm.overdueRatio.toFixed(2)} >= ${_DANGER} (belief untested; set boom_entry_gate_mode=enforce to act on it)`);
+              if (_enforce) continue;
             }
             if (_isCapture) {
               const _why = _overdueEnough ? `overdue ${_sm.overdueRatio.toFixed(2)}` : `burst compress ${((_sm.compressionScore||0)*100).toFixed(0)}%`;
@@ -7292,15 +7687,23 @@ async function handleRequest(req: Request): Promise<Response> {
             // Gate not run yet (ML path skipped) — run it now
             try {
               const isBoom2   = symbol.startsWith("BOOM");
-              const rawTicks2 = await fetchTicks(symbol, 400);
+              const longTicks2 = await fetchTicks(symbol, SPIKE_LOOKBACK);
+              const rawTicks2  = longTicks2.slice(-400);
+              if (longTicks2.length) (globalThis as any)[`${symbol}_last_price`] = Number(longTicks2[longTicks2.length - 1]);
               if (rawTicks2.length >= 50) {
-                const tss2     = detectLastSpike(rawTicks2, isBoom2);
+                const tss2     = detectLastSpike(longTicks2, isBoom2);
                 const pois2    = poissonSpikeProbability(symbol, tss2, 50);
                 const topo2    = topologicalPreSpikeScore(rawTicks2, 30);
-                const lowConv2 = pois2.probability < 0.08 || (!pois2.overdue && !topo2.preSpikePattern);
+                // The 8% floor only logs (see the main gate). "Not overdue and no squeeze"
+                // is the overdue belief again, so it follows boom_entry_gate_mode.
+                const _enf2    = String((cfg as any)?.boom_entry_gate_mode || "log") === "enforce";
+                const lowConv2 = !pois2.overdue && !topo2.preSpikePattern;
+                if (pois2.probability < 0.08) {
+                  scanLog.push(`${symbol}: fallback_poisson_low_LOGONLY prob=${(pois2.probability*100).toFixed(1)}%`);
+                }
                 if (lowConv2) {
-                  scanLog.push(`${symbol}: fallback_poisson_blocked prob=${(pois2.probability*100).toFixed(1)}%`);
-                  continue;
+                  scanLog.push(`${symbol}: fallback_not_due${_enf2 ? "" : "_LOGONLY"} prob=${(pois2.probability*100).toFixed(1)}%`);
+                  if (_enf2) continue;
                 }
                 console.log(`📊 ${symbol} fallback Poisson: ${pois2.verdict}`);
               }
@@ -7516,17 +7919,22 @@ async function handleRequest(req: Request): Promise<Response> {
     let _pendingBySymbol: Record<string, string> = {};
     let _pendingTotal = 0;
     try {
-      // Capital gate — how many rows are ACTUALLY still pending right now
-      // (a row the EA has already closed/expired genuinely isn't consuming
-      // margin anymore, so this stays status-filtered), AND created within
-      // the last 2 hours — a stale pending row from when the EA was
-      // offline shouldn't permanently jam the gate.
+      // Capital gate — count exactly what the EA can still act on, which is what
+      // the feed serves: status='pending' AND not yet expired. The old 120-minute
+      // age window was wrong in both directions: a 5-minute signal held a slot for
+      // two hours after it had already expired (this is what jammed the gate at
+      // 6/6), and a signal with a longer hold stopped being counted while it was
+      // still live. expires_at is the row's own answer to "is this still actionable",
+      // so use it and let the gate agree with the feed.
+      const _nowIsoGate = new Date().toISOString();
       const { data: _pendingRows } = await supabase.from("mt5_signals")
-        .select("symbol, created_at").eq("status", "pending");
-      _pendingTotal = (_pendingRows || []).filter((r: any) => {
-        const ageMinutes = (Date.now() - new Date(r.created_at).getTime()) / 60000;
-        return ageMinutes < 120;
-      }).length;
+        .select("symbol, created_at").eq("status", "pending").gt("expires_at", _nowIsoGate);
+      _pendingTotal = (_pendingRows || []).length;
+      // Retire what the feed will never serve again, so the table says what is true.
+      try {
+        await supabase.from("mt5_signals").update({ status: "expired" })
+          .eq("status", "pending").lte("expires_at", _nowIsoGate);
+      } catch (ex) { console.log(`⚠️  expired-signal sweep failed: ${ex}`); }
     } catch (ex) { console.log(`⚠️  MT5 pending-count lookup failed: ${ex}`); }
     try {
       // Dedup — deliberately status-AGNOSTIC. The MT5 EA (outside this repo)
@@ -7637,11 +8045,106 @@ async function handleRequest(req: Request): Promise<Response> {
       const _nowIso = new Date().toISOString();
       const _expiresAt = new Date(Date.now() + _holdMins * 60 * 1000).toISOString();
       try {
-        const { error: _e } = await supabase.from("mt5_signals").insert({
+        // Authorise before writing. Forecasting and authorisation are separate
+        // questions: the engine above decided WHAT, this decides WHETHER and HOW BIG,
+        // and it answers against cost rather than against zero.
+        const _authz = await authoriseSignal(supabase, _cand.symbol, _mt5Sym,
+                                             _cand.action, _candFpt.slPct);
+        // OBSERVE-ONLY until there are fills to learn from. With an empty history the
+        // posterior sits on the prior and abstains - which would stop the system
+        // trading because nothing has been measured, not because something has. Turn
+        // bot_config.authorise_enforce on once mt5_fills holds ~30 trades per side.
+        const _authEnforce = cfg.authorise_enforce === true;
+        if (_authz) {
+          console.log(`⚖️  ${_mt5Sym} ${_cand.action}: ${_authz.auth.reason} ` +
+                      `[${_authz.src}] (cost ${_authz.costR.toFixed(3)}R, posterior ` +
+                      `${_authz.auth.post.mean >= 0 ? "+" : ""}${_authz.auth.post.mean.toFixed(3)}` +
+                      `±${_authz.auth.post.sd.toFixed(3)}R)` +
+                      (_authEnforce ? "" : " [observe only]"));
+          scanLog.push(`${_cand.symbol}: ${_authz.auth.reason}` +
+                       (_authEnforce ? "" : " [observe only]"));
+        }
+        if (_authEnforce && _authz && _authz.auth.size <= 0) {
+          await supabase.from("mt5_signals").insert({
+            symbol: _mt5Sym, action: _cand.action, confidence: _cand.confidence,
+            status: "unauthorized",
+            sl_pct: _candFpt.slPct, tp_pct: _candFpt.tpPct, optimal_hold_mins: _holdMins,
+            expires_at: _expiresAt, risk_mult: 0, p_edge: _authz.auth.p,
+          });
+          console.log(`🚫 ${_mt5Sym} ${_cand.action} not authorised — not sent to EA`);
+          continue;
+        }
+        // ── B5: the plan's real expected result, and the SELL target floor ──────
+        // Everything here is in AVERAGE SPIKES, which is what boom_plan_table is keyed
+        // on, and the stop and target arrive as percentages of price, so they are
+        // converted once using the measured mean spike.
+        let _tpPctOut = _candFpt.tpPct;
+        let _expectedAfter: number | null = null;
+        let _planNote = "";
+        if (/^(BOOM|CRASH)/i.test(_cand.symbol)) {
+          const _hz = await loadHazard(supabase);
+          const _pl = await loadPlanTable(supabase);
+          const _hzRow = _hz.find(r => symKey(r.symbol) === symKey(_mt5Sym));
+          const _mean = Number(_hzRow?.mean_spike || (cfg as any)?.boom_mean_spike_units || 0);
+          // The last price the spike gate saw; if that gate did not run this cycle, the
+          // last 1-minute close. Without a price nothing below can be converted, and the
+          // whole check used to skip silently because nothing ever set this value.
+          let _px = Number((globalThis as any)[`${_cand.symbol}_last_price`] || 0);
+          if (!(_px > 0)) {
+            try {
+              const _pc = await fetchCandles(_cand.symbol, 60, 2);
+              if (_pc && _pc.length) _px = parseFloat(_pc[_pc.length - 1].close);
+            } catch (_e) { /* no price: the check is skipped and logged below */ }
+          }
+          if (!(_px > 0)) scanLog.push(`${_cand.symbol}: plan_check_skipped — no price`);
+          if (_mean > 0 && _px > 0) {
+            const _stopSpikes = (_candFpt.slPct * _px) / _mean;
+            const _tgtSpikes  = (_candFpt.tpPct * _px) / _mean;
+            const _exp = expectedAfterSpread(_pl, _mt5Sym, _cand.action,
+                                             _stopSpikes, _tgtSpikes);
+            if (_exp) {
+              _expectedAfter = _exp.expected;
+              _planNote = ` measured win ${(_exp.win_chance * 100).toFixed(0)}% ` +
+                          `exp ${_exp.expected >= 0 ? "+" : ""}${_exp.expected.toFixed(3)} spikes`;
+            }
+            // A SELL target below stop + leftover + spread loses more than it wins by
+            // construction, whatever the win rate looks like. The floor is logged until
+            // boom_sell_target_floor is set to enforce.
+            const _leftover = Number(_hzRow?.leftover_mean
+                                     || (cfg as any)?.boom_leftover_units || _mean);
+            const _floorPct = ((_candFpt.slPct * _px) + _leftover
+                               + Number((cfg as any)?.boom_spread_units ?? 1.26)) / _px;
+            const _isDriftSell = (/^BOOM/i.test(_cand.symbol) && _cand.action === "SELL")
+                              || (/^CRASH/i.test(_cand.symbol) && _cand.action === "BUY");
+            if (_isDriftSell && _candFpt.tpPct < _floorPct) {
+              const _mode = String((cfg as any)?.boom_sell_target_floor || "log");
+              scanLog.push(`${_cand.symbol}: sell_target_below_floor${_mode === "enforce" ? "" : "_LOGONLY"} — ` +
+                           `tp ${(_candFpt.tpPct * 100).toFixed(3)}% < floor ${(_floorPct * 100).toFixed(3)}% ` +
+                           `(stop + leftover ${_leftover.toFixed(1)}u + spread)`);
+              if (_mode === "enforce") _tpPctOut = _floorPct;
+            }
+          }
+        }
+        if (_planNote) console.log(`📐 ${_mt5Sym} ${_cand.action}:${_planNote}`);
+
+        const _sigRow: Record<string, unknown> = {
           symbol: _mt5Sym, action: _cand.action, confidence: _cand.confidence, status: "pending",
-          sl_pct: _candFpt.slPct, tp_pct: _candFpt.tpPct, optimal_hold_mins: _holdMins,
+          sl_pct: _candFpt.slPct, tp_pct: _tpPctOut, optimal_hold_mins: _holdMins,
           expires_at: _expiresAt,
-        });
+          expected_result_after_spread: _expectedAfter,
+          // Served to the EA as a size only when enforcing; otherwise a 0.18x evidence
+          // cap on an empty history would shrink every trade for no measured reason.
+          risk_mult: (_authEnforce && _authz) ? _authz.auth.size : null,
+          p_edge:    _authz ? _authz.auth.p : null,
+        };
+        let { error: _e } = await supabase.from("mt5_signals").insert(_sigRow);
+        // If the column has not been added yet, the signal must still reach the EA. A
+        // missing log field is never a reason to stop trading.
+        if (_e && /expected_result_after_spread/.test(_e.message || "")) {
+          console.log(`⚠️  mt5_signals has no expected_result_after_spread column yet - writing the signal without it`);
+          delete _sigRow.expected_result_after_spread;
+          ({ error: _e } = await supabase.from("mt5_signals").insert(_sigRow));
+        }
         if (_e) console.log(`⚠️  MT5 signal write error (${_mt5Sym}): ${_e.message}`);
         else {
           _pendingBySymbol[_mt5Sym] = _nowIso;

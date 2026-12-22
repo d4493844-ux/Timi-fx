@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import Dashboard from "./components/Dashboard";
 import Trades from "./components/Trades";
 import Signals from "./components/Signals";
+import Analysis from "./components/Analysis";
 import History from "./components/History";
 import ForexNews from './components/ForexNews';
 import Settings from "./components/Settings";
@@ -58,6 +59,7 @@ export default function App() {
     dashboard: Dashboard,
     trades:    Trades,
     signals:   Signals,
+    analysis:  Analysis,
     news:      ForexNews,
     history:   History,
     settings:  Settings,
