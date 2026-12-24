@@ -1,0 +1,66 @@
+# One-off: the SCT real-price test with full history, run on GitHub's runner.
+#
+# This exists because neither your Codespace nor a Claude session can reach a price
+# server - both sit behind an allowlist that permits package registries and GitHub and
+# refuses query1.finance.yahoo.com and ws.derivws.com with a 403. GitHub's runners have
+# open network, so this is the one place the download actually works.
+#
+# Trigger it by hand: Actions tab -> "SCT real-price test" -> Run workflow.
+# The report lands on the sct-paper branch as SCT_REAL_REPORT.txt and is also attached
+# to the run as a downloadable artifact.
+name: SCT real-price test
+on:
+  workflow_dispatch:
+    inputs:
+      args:
+        description: "extra arguments for sct_real.py"
+        required: false
+        default: "--yahoo"
+permissions:
+  contents: write
+concurrency:
+  group: sct-real
+  cancel-in-progress: false
+jobs:
+  real:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: xs-research
+          path: code
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install numpy websockets
+      - name: Tests first
+        run: python3 code/research/analysis_checker/test_sct.py
+      - name: Run the real-price test
+        run: |
+          cd code
+          python3 research/analysis_checker/sct_real.py ${{ inputs.args }} 2>&1 \
+            | tee ../sct_real_report.txt
+      - name: Attach the report to this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: sct-real-report
+          path: sct_real_report.txt
+      - name: Put it on the sct-paper branch too
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          URL="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          if git ls-remote --exit-code --heads "$URL" sct-paper >/dev/null 2>&1; then
+            git clone --depth 1 -b sct-paper "$URL" ledger
+          else
+            mkdir ledger && cd ledger && git init -q -b sct-paper && git remote add origin "$URL" && cd ..
+          fi
+          cp sct_real_report.txt ledger/SCT_REAL_REPORT.txt
+          cd ledger
+          git config user.name "sct-paper-bot"
+          git config user.email "sct-paper-bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -q -m "SCT real-price report $(date -u +'%Y-%m-%d %H:%M')"
+          git push -q origin sct-paper
