@@ -1,0 +1,27 @@
+{
+  "written_before_results": "2026-12-26T00:49:52.183888+00:00",
+  "dev_period": "start of data to 2014-12-31",
+  "oos_period": "2015-01-01 to 2020-05-14 (held back, run once per chosen setting)",
+  "recent_check": "gold 2020-01 to end of second source",
+  "gate1": {
+    "min_trades": 100,
+    "min_mean_net_bp": 0.0,
+    "min_t": 2.0,
+    "min_profit_factor": 1.1,
+    "min_share_positive_years": 0.6,
+    "spread_stress_mult": 1.5,
+    "pick": "highest t among passing settings, one per idea per market"
+  },
+  "gate2": {
+    "min_mean_net_bp": 0.0,
+    "max_p_holm": 0.05,
+    "max_p_random_entry": 0.05,
+    "random_entry_draws": 1000,
+    "random_entry_null": "same side and holding time, random day and time of day",
+    "spread_stress_mult": 1.5
+  },
+  "gate3": {
+    "min_mean_net_bp": 0.0
+  },
+  "costs": "costs.py: spread once per round trip, swap per 17:00 New York rollover"
+}

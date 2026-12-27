@@ -1,0 +1,12 @@
+IBS long-only on US Tech 100: buy at the close when IBS is below the level, sell next close
+level | dev 2005-14: trades, avg net bp, t | held-back 2015-20: trades, avg, t | recent 2020-25 (QQQ): trades, avg, t
+0.10 | 225, 25.6, 2.46 | 103, 21.2, 1.46 | 149, 23.7, 1.82
+0.15 | 351, 20.5, 2.58 | 154, 25.2, 1.88 | 219, 12.6, 1.17
+0.20 | 468, 21.4, 2.96 | 207, 26.0, 2.39 | 276, 14.9, 1.46
+0.25 | 575, 20.5, 3.21 | 266, 23.1, 2.49 | 321, 13.3, 1.44
+0.30 | 682, 16.2, 2.88 | 319, 16.8, 2.03 | 368, 15.6, 1.86
+
+Same entry (IBS < 0.2), different exits | dev | held-back | recent
+next close | 468, 21.4, 2.96 | 207, 26.0, 2.39 | 276, 14.9, 1.46
+first close above yesterday's high | 297, 36.0, 2.40 | 144, 43.7, 2.29 | 178, 45.3, 2.57
+IBS above 0.8 | 319, 31.6, 2.28 | 149, 42.5, 2.59 | 186, 40.0, 2.59
