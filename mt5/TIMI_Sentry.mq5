@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//| TIMI_ExitManager2.mq5                                              |
+//| TIMI_Sentry.mq5                                              |
 //| Family H exit for TIMI-FX (doc sections H3, H4, H7)               |
 //|                                                                   |
 //| Runs on one chart beside the TIMI EA. It leaves every trade alone |
@@ -37,9 +37,29 @@
 //|  With the grind now exactly fair, pace is exactly zero when no     |
 //|  spike exceeds the cushion, and that fell through to the pace test |
 //|  and closed winning trades.                                        |
+//|                                                                   |
+//| Renamed from TIMI_ExitManager2 at v2.23. Same EA, new name, so MT5 |
+//| treats it as a new expert: the inputs on its chart start at these  |
+//| compiled defaults. Its log, queue and state files keep their old   |
+//| names, so nothing in flight is lost.                               |
+//|                                                                   |
+//| v2.23 adds three things from the order flow research (sections 5  |
+//| and 6), all recording only until their own test passes:           |
+//|  1. two volatility forecasters per symbol, refreshed every hour   |
+//|     from 30 days of 1-minute bars: HAR (last hour, last day, last  |
+//|     week) and GARCH(1,1). "High" only when BOTH say the next hour  |
+//|     will be at least 1.5x the usual hour.                          |
+//|  2. one exit score per trade, the average of its warning signs:    |
+//|     volatility high on both forecasters, how far it is down, how   |
+//|     straight price is moving against it, and on Boom/Crash the     |
+//|     half-life reading and whether spikes are bunching up. At 0.6   |
+//|     it would close the trade, and in phase 2 high volatility would |
+//|     halve the trail so it gets out faster.                         |
+//|  3. every reading goes to MQL5\Files\TIMI_ExitScore_log.csv, so   |
+//|     the next log export is the test. InpScoreAct turns it on.      |
 //+------------------------------------------------------------------+
 #property copyright "Mobtech"
-#property version   "2.22"
+#property version   "2.23"
 #property description "TIMI-FX exit: let winners run, close Boom/Crash trades whose signal life is spent"
 
 #include <Trade\Trade.mqh>
@@ -152,6 +172,18 @@ input double InpLifePathR        = 0.0;     // No path left when even its best c
 input bool   InpBanBoom500Buy    = true;    // Close any Boom 500 BUY as soon as it opens (costs the spread)
 
 //--- Report fills back to the system
+//--- Volatility forecasters and exit score (v2.23)
+input group "Volatility forecasters and exit score (records only until tested)"
+input bool   InpScore            = true;    // Work out the forecasts and the exit score
+input bool   InpScoreAct         = false;   // Let the score close trades and tighten trails (false = record only)
+input double InpScoreClose       = 0.6;     // Close when the exit score reaches this (0 to 1)
+input double InpVolHighRatio     = 1.5;     // Volatility is high when BOTH forecasts are this many times the usual hour
+input double InpVolTrailMult     = 0.5;     // Phase 2 trail distance times this while volatility is high
+input int    InpVolDays          = 30;      // Days of 1-minute bars the forecasters learn from
+input double InpScoreLossR       = 0.5;     // A trade this many R down counts as fully down
+input int    InpClusterSec       = 600;     // Boom/Crash: window for spikes bunching up, seconds
+input bool   InpScoreLogCSV      = true;    // Write readings to MQL5\Files\TIMI_ExitScore_log.csv
+
 input group "Report fills to Supabase"
 input bool   InpReport           = true;    // Send every closed trade back to the system
 input string InpReportUrl         = "https://pedbupgjxlcumidwoktc.supabase.co/functions/v1/timi-analysis"; // Endpoint
@@ -189,11 +221,17 @@ public:
    double            gapMean;       // target: the average jump, which is what the drift
                                     // between two jumps is worth on a fair instrument
    bool              seeded;
+   long              volHour;       // hour the forecasts were last worked out
+   bool              volOK;         // enough bars for both forecasters
+   double            volMed;        // usual hourly variance (median of 30 days)
+   double            volHAR;        // HAR forecast of next hour's variance
+   double            volGARCH;      // GARCH(1,1) forecast of next hour's variance
                      CSym(void)
      {
       name = ""; cls = CLS_FX; spikeN = 0; spikeDir = 0; atrH = INVALID_HANDLE;
       lastMsc = 0; seenAtLast = 0; head = -1; count = 0; medAbs = 0; sinceMed = 0;
       nSpikes = 0; spHead = -1; gapG = 0; gapMed = 0; gapMean = 0; seeded = false;
+      volHour = -1; volOK = false; volMed = 0; volHAR = 0; volGARCH = 0;
      }
    int               Idx(int back) { return (head - back + RING * 4) % RING; }
   };
@@ -230,6 +268,10 @@ public:
    double            lifeSurv;      // last reading: chance of reaching safety, 0..1
    double            lifeHL;        // last reading: half-life in minutes
    bool              lifeWarned;    // spent already printed once (log-only mode)
+   long              scoreNextMsc;  // next exit-score reading
+   long              scoreLogMin;   // last minute of age written to the score log
+   bool              scoreFlagged;  // score has reached the close level at least once
+   bool              volHigh;       // both forecasters say high right now
    bool              tpSet;         // measured target already applied to this position
    double            lastStop;
    int               fadeCnt;
@@ -251,6 +293,7 @@ public:
       running = false; openTime = 0; openMsc = 0; actTime = 0; best = 0; atrAct = 0; k = 0; cost = 0; gapG = 0;
       gapMed = 0; c1 = 0; c2 = 0; p1Warned = false; tpSet = false;
       slNow = 0; lifeNextMsc = 0; lifeLogMin = -1; lifeSurv = -1; lifeHL = -1; lifeWarned = false;
+      scoreNextMsc = 0; scoreLogMin = -1; scoreFlagged = false; volHigh = false;
       bestTime = 0; lastStop = 0; fadeCnt = 0; erCnt = 0; volFadeStart = 0; jumpArmed = false; fxVolCnt = 0;
       fxERCnt = 0; lastBar = 0; lastModify = 0; closeReq = false; closeWhy = ""; closeSent = false; seen = false; missing = 0;
      }
@@ -272,6 +315,7 @@ int     g_qTries[];
 bool    g_act = true;       // false = log only
 string  g_filter[];
 string  g_lifeLine = "";    // latest signal-life reading, shown on the chart
+string  g_scoreLine = "";   // latest exit-score reading, shown on the chart
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -280,7 +324,7 @@ int OnInit()
    if(InpDemoOnly && AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
      {
       g_act = false;
-      Print("TIMI_ExitManager2: this is not a demo account and InpDemoOnly is true, so it will only log.");
+      Print("TIMI_Sentry: this is not a demo account and InpDemoOnly is true, so it will only log.");
      }
    if(StringLen(InpSymbols) > 0)
      {
@@ -295,10 +339,11 @@ int OnInit()
    QueueLoad();
    EventSetMillisecondTimer(MathMax(50, InpTimerMs));
    if(InpReport && InpReportKey == "")
-      Print("TIMI_ExitManager2: WARNING - InpReportKey is empty, so fill reports will be refused. Type the key in the Inputs tab.");
-   Print("TIMI_ExitManager2 started. Acting: ", (g_act ? "yes" : "no, log only"),
+      Print("TIMI_Sentry: WARNING - InpReportKey is empty, so fill reports will be refused. Type the key in the Inputs tab.");
+   Print("TIMI_Sentry started. Acting: ", (g_act ? "yes" : "no, log only"),
          ". Signal life: ", (InpLife ? (InpLifeAct ? "on" : "log only") : "off"),
-         ". Boom 500 buy ban: ", (InpBanBoom500Buy ? "on" : "off"));
+         ". Boom 500 buy ban: ", (InpBanBoom500Buy ? "on" : "off"),
+         ". Exit score: ", (InpScore ? (InpScoreAct ? "acting" : "recording only") : "off"));
    return(INIT_SUCCEEDED);
   }
 
@@ -542,7 +587,7 @@ int SymIndex(string sym)
    int k = ArraySize(g_syms);
    ArrayResize(g_syms, k + 1);
    g_syms[k] = S;
-   Print("TIMI_ExitManager2: managing ", sym, " as ", ClsName(S.cls));
+   Print("TIMI_Sentry: managing ", sym, " as ", ClsName(S.cls));
    return k;
   }
 
@@ -665,7 +710,7 @@ CPos *NewPos(ulong ticket, int si)
         {
          double a = ATRNow(S);
          if(a > 0) P.gapG = (S.gapG > 0 ? S.gapG : InpGapFallbackATR * a);
-         PrintFormat("TIMI_ExitManager2: #%I64d recovered without a stored gap, re-measured G=%s",
+         PrintFormat("TIMI_Sentry: #%I64d recovered without a stored gap, re-measured G=%s",
                      P.ident, DoubleToString(P.gapG, 5));
         }
      }
@@ -706,7 +751,7 @@ void Activate(CPos *P, CSym *S, const MqlTick &t, double cost)
    GlobalVariableSet(GV("C1", P.ident), P.c1);
    GlobalVariableSet(GV("C2", P.ident), P.c2);
    GlobalVariableSet(GV("BT", P.ident), (double)P.bestTime);
-   PrintFormat("TIMI_ExitManager2: phase 2 on %s %s #%I64d, R=%s, C1=%s, C2=%s, ATR=%s%s",
+   PrintFormat("TIMI_Sentry: phase 2 on %s %s #%I64d, R=%s, C1=%s, C2=%s, ATR=%s%s",
                P.sym, (P.s > 0 ? "BUY" : "SELL"), P.ident,
                DoubleToString(P.R, 5), DoubleToString(P.c1, 5), DoubleToString(P.c2, 5),
                DoubleToString(P.atrAct, 5),
@@ -859,7 +904,7 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    if(!isSpent) return false;
    if(InpLifeAct)
      {
-      PrintFormat("TIMI_ExitManager2: %s #%I64d signal spent at %.1f min: %.0f%% chance to reach safety, half-life %.1f min, profit %.2f R",
+      PrintFormat("TIMI_Sentry: %s #%I64d signal spent at %.1f min: %.0f%% chance to reach safety, half-life %.1f min, profit %.2f R",
                   P.sym, P.ident, ageMin, surv * 100.0, hl, prof / P.R);
       P.lifeWarned = true;
       RequestClose(P, noPath ? "signal spent: no path left" : "signal half-life spent");
@@ -868,12 +913,220 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    if(!P.lifeWarned)
      {
       P.lifeWarned = true;
-      PrintFormat("TIMI_ExitManager2: %s #%I64d signal spent at %.1f min (log only): %.0f%% chance to reach safety",
+      PrintFormat("TIMI_Sentry: %s #%I64d signal spent at %.1f min (log only): %.0f%% chance to reach safety",
                   P.sym, P.ident, ageMin, surv * 100.0);
      }
    return false;
   }
 
+
+//+------------------------------------------------------------------+
+//| Volatility forecasters (v2.23)                                    |
+//|                                                                   |
+//| HAR (Corsi): next hour's swing is a mix of the last hour's, the   |
+//| last day's and the last week's. Fitted by least squares on the    |
+//| symbol's own 30 days of hours, refitted every hour.               |
+//| GARCH(1,1): yesterday's surprise plus a slow pull back to normal. |
+//| Fixed alpha 0.05, beta 0.94 (the usual RiskMetrics values) with   |
+//| the long-run level taken from the same 30 days, so it needs no    |
+//| fitting that could go wrong live. Two different models, so the   |
+//| exit only treats volatility as high when both agree.              |
+//+------------------------------------------------------------------+
+bool Solve4(double &A[][4], double &b[], double &x[])
+  {
+   double M[4][5];
+   for(int i = 0; i < 4; i++) { for(int j = 0; j < 4; j++) M[i][j] = A[i][j]; M[i][4] = b[i]; }
+   for(int c = 0; c < 4; c++)
+     {
+      int piv = c;
+      for(int r = c + 1; r < 4; r++) if(MathAbs(M[r][c]) > MathAbs(M[piv][c])) piv = r;
+      if(MathAbs(M[piv][c]) < 1e-30) return false;
+      if(piv != c) for(int j = 0; j < 5; j++) { double tmp = M[c][j]; M[c][j] = M[piv][j]; M[piv][j] = tmp; }
+      for(int r = 0; r < 4; r++)
+        {
+         if(r == c) continue;
+         double f = M[r][c] / M[c][c];
+         for(int j = c; j < 5; j++) M[r][j] -= f * M[c][j];
+        }
+     }
+   ArrayResize(x, 4);
+   for(int i = 0; i < 4; i++) x[i] = M[i][4] / M[i][i];
+   return true;
+  }
+
+void VolUpdate(CSym *S)
+  {
+   long hour = (long)TimeCurrent() / 3600;
+   if(hour == S.volHour) return;
+   S.volHour = hour;
+   S.volOK = false;
+   int want = MathMax(7, InpVolDays) * 1440;
+   double c[];
+   int n = CopyClose(S.name, PERIOD_M1, 1, want, c);   // oldest first
+   if(n < 7 * 1440) return;
+   int nH = (n - 1) / 60;
+   if(nH < 200) return;
+   double rv[];
+   ArrayResize(rv, nH);
+   double r[];
+   ArrayResize(r, n - 1);
+   for(int i = 1; i < n; i++) r[i - 1] = (c[i] > 0 && c[i - 1] > 0 ? MathLog(c[i] / c[i - 1]) : 0);
+   int off = (n - 1) - nH * 60;                      // drop the oldest few minutes so hours end now
+   for(int h = 0; h < nH; h++)
+     {
+      double ss = 0;
+      for(int k = 0; k < 60; k++) { double x = r[off + h * 60 + k]; ss += x * x; }
+      rv[h] = ss;
+     }
+   double srt[];
+   ArrayCopy(srt, rv);
+   ArraySort(srt);
+   S.volMed = srt[nH / 2];
+   if(S.volMed <= 0) return;
+
+   // HAR: rv[t+1] = b0 + b1 rv[t] + b2 mean(rv[t-23..t]) + b3 mean(rv[t-119..t])
+   double A[4][4]; double b[4];
+   for(int i = 0; i < 4; i++) { b[i] = 0; for(int j = 0; j < 4; j++) A[i][j] = 0; }
+   double d24 = 0, d120 = 0;
+   for(int k = 0; k < 120; k++) { d120 += rv[k]; if(k >= 96) d24 += rv[k]; }
+   double hx1 = 0, hx2 = 0, hx3 = 0;
+   for(int t = 119; t < nH; t++)
+     {
+      if(t > 119) { d24 += rv[t] - rv[t - 24]; d120 += rv[t] - rv[t - 120]; }
+      double xv[4];
+      xv[0] = 1; xv[1] = rv[t]; xv[2] = d24 / 24.0; xv[3] = d120 / 120.0;
+      if(t == nH - 1) { hx1 = xv[1]; hx2 = xv[2]; hx3 = xv[3]; break; }
+      double y = rv[t + 1];
+      for(int i = 0; i < 4; i++) { b[i] += xv[i] * y; for(int j = 0; j < 4; j++) A[i][j] += xv[i] * xv[j]; }
+     }
+   double beta[];
+   double har = hx3;                                  // falls back to last week's average
+   if(Solve4(A, b, beta)) har = beta[0] + beta[1] * hx1 + beta[2] * hx2 + beta[3] * hx3;
+   if(har <= 0) har = hx3;
+   S.volHAR = har;
+
+   // GARCH(1,1) on 1-minute returns, then summed over the next 60 minutes
+   double alpha = 0.05, bet = 0.94;
+   double V = 0;
+   for(int i = 0; i < n - 1; i++) V += r[i] * r[i];
+   V /= (n - 1);
+   double w = V * (1.0 - alpha - bet);
+   double s2 = V;
+   for(int i = 0; i < n - 1; i++) s2 = w + alpha * r[i] * r[i] + bet * s2;
+   double g = 0, pw = 1;
+   for(int k = 0; k < 60; k++) { g += V + pw * (s2 - V); pw *= (alpha + bet); }
+   S.volGARCH = g;
+   S.volOK = true;
+  }
+
+// Poisson chance of at least k events when m are expected
+double PoissonTail(int k, double m)
+  {
+   if(k <= 0) return 1.0;
+   double term = MathExp(-m), cdf = term;
+   for(int i = 1; i < k; i++) { term *= m / i; cdf += term; }
+   return MathMax(0.0, 1.0 - cdf);
+  }
+
+void ScoreLog(CPos *P, double ageMin, double profR, double rH, double rG, double vPart, double lPart,
+              double pPart, double lifePart, double cPart, double score, string action)
+  {
+   if(!InpScoreLogCSV) return;
+   int h = FileOpen("TIMI_ExitScore_log.csv", FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_SHARE_READ, ',');
+   if(h == INVALID_HANDLE) return;
+   if(FileSize(h) == 0)
+      FileWrite(h, "time", "symbol", "side", "position", "phase2", "age_min", "profit_R", "har_ratio", "garch_ratio",
+                "vol_part", "down_part", "push_part", "life_part", "cluster_part", "score", "action");
+   FileSeek(h, 0, SEEK_END);
+   FileWrite(h, TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), P.sym, (P.s > 0 ? "BUY" : "SELL"),
+             IntegerToString(P.ident), (P.running ? "yes" : "no"), DoubleToString(ageMin, 2), DoubleToString(profR, 2),
+             DoubleToString(rH, 2), DoubleToString(rG, 2), DoubleToString(vPart, 2), DoubleToString(lPart, 2),
+             DoubleToString(pPart, 2), (lifePart >= 0 ? DoubleToString(lifePart, 2) : ""),
+             (cPart >= 0 ? DoubleToString(cPart, 2) : ""), DoubleToString(score, 2), action);
+   FileClose(h);
+  }
+
+// One exit-score reading for one trade. Every sign is scaled 0 to 1 and the score is
+// their plain average: with no record yet of which sign matters most, equal weights are
+// the honest starting point (Isichenko, forecast combining). Close level 0.6.
+void ScoreCheck(CPos *P, CSym *S)
+  {
+   if(!InpScore || P.R <= 0 || P.closeReq) return;
+   bool bc = (S.cls == CLS_BOOM || S.cls == CLS_CRASH);
+   if(bc && !P.exposed) return;                      // protected side: the spike is the payout
+   if(bc && P.running) return;                       // Boom/Crash phase 2 has its own lock
+   MqlTick t;
+   if(!SymbolInfoTick(S.name, t)) return;
+   if(t.time_msc < P.scoreNextMsc) return;
+   P.scoreNextMsc = t.time_msc + 5000;
+   if(!bc) VolUpdate(S);                             // Boom/Crash volatility is set by Deriv
+
+   double px   = (P.s > 0 ? t.bid : t.ask);
+   double prof = P.s * (px - P.entry);
+   double profR = prof / P.R;
+   double ageMin = (double)(TimeCurrent() - P.openTime) / 60.0;
+
+   // down: how far below entry, as a share of InpScoreLossR
+   double lPart = MathMax(0.0, MathMin(1.0, -profR / MathMax(0.01, InpScoreLossR)));
+
+   double rH = 0, rG = 0, vPart = 0, pPart = 0, lifePart = -1, cPart = -1;
+   double sum = 0; int cnt = 0;
+   if(!bc)
+     {
+      if(S.volOK)
+        {
+         rH = S.volHAR / S.volMed; rG = S.volGARCH / S.volMed;
+         double both = MathMin(rH, rG);              // high only when both agree
+         vPart = MathMax(0.0, MathMin(1.0, (both - 1.0) / MathMax(0.01, InpVolHighRatio - 1.0)));
+         P.volHigh = (both >= InpVolHighRatio);
+        }
+      // push: how straight price has moved against the trade over the last 10 minutes
+      double c[];
+      if(CopyClose(S.name, PERIOD_M1, 0, 11, c) == 11)
+        {
+         double path = 0;
+         for(int i = 1; i <= 10; i++) path += MathAbs(c[i] - c[i - 1]);
+         double mv = P.s * (c[10] - c[0]);
+         if(path > 0 && mv < 0) pPart = MathMin(1.0, -mv / path);
+        }
+      sum = vPart + lPart + pPart; cnt = 3;
+     }
+   else
+     {
+      if(P.lifeSurv >= 0) lifePart = 1.0 - P.lifeSurv;
+      double lam = SpikeRate(S);
+      if(lam > 0)
+        {
+         long now = S.tm[S.head];
+         int k = 0;
+         for(int i = 0; i < S.nSpikes; i++) if(now - S.spMs[i] <= (long)InpClusterSec * 1000) k++;
+         cPart = 1.0 - PoissonTail(k, lam * InpClusterSec);   // near 1 when spikes are bunching up
+        }
+      sum = lPart; cnt = 1;
+      if(lifePart >= 0) { sum += lifePart; cnt++; }
+      if(cPart >= 0)    { sum += cPart;    cnt++; }
+     }
+   double score = sum / cnt;
+   bool closeNow = (!P.running && score >= InpScoreClose);
+   string action = (closeNow ? (InpScoreAct && g_act ? "close" : "would close") :
+                    (P.running && P.volHigh ? (InpScoreAct ? "trail halved" : "would halve trail") : "watch"));
+   g_scoreLine = StringFormat("%s #%I64d  exit score %.2f%s", P.sym, P.ident, score,
+                              (S.volOK && !bc ? StringFormat(", volatility %.1fx and %.1fx usual", rH, rG) : ""));
+
+   long ageWhole = (long)MathFloor(ageMin);
+   if((closeNow && !P.scoreFlagged) || ageWhole != P.scoreLogMin)
+     {
+      P.scoreLogMin = ageWhole;
+      ScoreLog(P, ageMin, profR, rH, rG, vPart, lPart, pPart, lifePart, cPart, score, action);
+     }
+   if(closeNow && !P.scoreFlagged)
+     {
+      P.scoreFlagged = true;
+      PrintFormat("TIMI_Sentry: %s #%I64d exit score %.2f at %.1f min (%s)", P.sym, P.ident, score, ageMin,
+                  (InpScoreAct ? "closing" : "record only"));
+     }
+   if(closeNow && InpScoreAct) RequestClose(P, "exit score");
+  }
 
 // one new tick for one position
 void OnPosTick(CPos *P, CSym *S, const MqlTick &t, double move, bool isSpike)
@@ -938,7 +1191,7 @@ void OnPosTick(CPos *P, CSym *S, const MqlTick &t, double move, bool isSpike)
          if(!P.p1Warned)
            {
             P.p1Warned = true;
-            PrintFormat("TIMI_ExitManager2: %s #%I64d past the %d-minute phase-1 cap with %s of %s to C1 (log only)",
+            PrintFormat("TIMI_Sentry: %s #%I64d past the %d-minute phase-1 cap with %s of %s to C1 (log only)",
                         P.sym, P.ident, InpBCPhase1MaxMin,
                         DoubleToString(P.s * (px - P.entry), 5), DoubleToString(A, 5));
            }
@@ -1091,6 +1344,8 @@ void Manage(CPos *P, CSym *S)
       double sv = ShortVol(P, S);
       if(sv > 0) gap = P.k * sv;
      }
+   // v2.23: get out faster while both forecasters say volatility is high
+   if(InpScoreAct && P.volHigh && !spike2) gap *= MathMax(0.1, InpVolTrailMult);
    double trail = P.best - P.s * gap;
 
    // Stage 2 only once the trade has nine spikes in ten of cushion. Before that the
@@ -1127,7 +1382,7 @@ void Manage(CPos *P, CSym *S)
    P.lastModify = TimeCurrent();
    if(!g_act)
      {
-      PrintFormat("TIMI_ExitManager (log only): would set %s #%I64d stop %s, TP %s",
+      PrintFormat("TIMI_Sentry (log only): would set %s #%I64d stop %s, TP %s",
                   P.sym, P.ident, DoubleToString(newSL, digits), DoubleToString(newTP, digits));
       if(better) P.lastStop = newSL;
       return;
@@ -1139,7 +1394,7 @@ void Manage(CPos *P, CSym *S)
       GlobalVariableSet(GV("B", P.ident), P.best);
      }
    else
-      PrintFormat("TIMI_ExitManager2: stop change on #%I64d failed, retcode %d", P.ident, g_trade.ResultRetcode());
+      PrintFormat("TIMI_Sentry: stop change on #%I64d failed, retcode %d", P.ident, g_trade.ResultRetcode());
   }
 
 void DoClose(CPos *P)
@@ -1147,18 +1402,18 @@ void DoClose(CPos *P)
    if(!P.closeReq || P.closeSent) return;
    if(!g_act)
      {
-      PrintFormat("TIMI_ExitManager (log only): would close %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
+      PrintFormat("TIMI_Sentry (log only): would close %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
       P.closeSent = true;
       return;
      }
    if(g_trade.PositionClose(P.ticket, InpSlippagePoints))
      {
       P.closeSent = true;
-      PrintFormat("TIMI_ExitManager2: closed %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
+      PrintFormat("TIMI_Sentry: closed %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
      }
    else
      {
-      PrintFormat("TIMI_ExitManager2: close of #%I64d failed, retcode %d, will retry", P.ident, g_trade.ResultRetcode());
+      PrintFormat("TIMI_Sentry: close of #%I64d failed, retcode %d, will retry", P.ident, g_trade.ResultRetcode());
       P.closeReq = true;
      }
   }
@@ -1214,7 +1469,7 @@ void SetMeasuredTarget(CPos *P, CSym *S)
    if(!g_act)
      {
       P.tpSet = true;
-      PrintFormat("TIMI_ExitManager2 (log only): would pull %s #%I64d target from %s to %s (avg jump %s over %d measured)",
+      PrintFormat("TIMI_Sentry (log only): would pull %s #%I64d target from %s to %s (avg jump %s over %d measured)",
                   P.sym, P.ident, DoubleToString(curTP, digits), DoubleToString(want, digits),
                   DoubleToString(S.gapMean, 5), S.nSpikes);
       return;
@@ -1222,12 +1477,12 @@ void SetMeasuredTarget(CPos *P, CSym *S)
    if(g_trade.PositionModify(P.ticket, curSL, want))
      {
       P.tpSet = true;
-      PrintFormat("TIMI_ExitManager2: %s #%I64d target %s -> %s, one average jump of %s measured over %d jumps",
+      PrintFormat("TIMI_Sentry: %s #%I64d target %s -> %s, one average jump of %s measured over %d jumps",
                   P.sym, P.ident, DoubleToString(curTP, digits), DoubleToString(want, digits),
                   DoubleToString(S.gapMean, 5), S.nSpikes);
      }
    else
-      PrintFormat("TIMI_ExitManager2: target change on #%I64d failed, retcode %d",
+      PrintFormat("TIMI_Sentry: target change on #%I64d failed, retcode %d",
                   P.ident, g_trade.ResultRetcode());
   }
 
@@ -1285,7 +1540,7 @@ void QueueLoad()
       if(StringLen(line) > 10) { QueuePush(line); n++; }
      }
    FileClose(h);
-   if(n > 0) Print("TIMI_ExitManager2: ", n, " unsent fill report(s) recovered.");
+   if(n > 0) Print("TIMI_Sentry: ", n, " unsent fill report(s) recovered.");
   }
 
 // One send per timer pass. A fill that cannot be delivered is not lost: the CSV log
@@ -1296,7 +1551,7 @@ void QueueDrain()
    if(StringLen(InpReportKey) == 0)
      {
       static bool warned = false;
-      if(!warned) { Print("TIMI_ExitManager2: InpReportKey is empty, fill reports are queued but not sent."); warned = true; }
+      if(!warned) { Print("TIMI_Sentry: InpReportKey is empty, fill reports are queued but not sent."); warned = true; }
       return;
      }
    char post[], res[];
@@ -1322,17 +1577,17 @@ void QueueDrain()
    // field it objected to, which is the difference between a five-minute fix and an hour.
    string said = (ArraySize(res) > 0) ? CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8) : "";
    StringReplace(said, "\n", " ");
-   PrintFormat("TIMI_ExitManager2: fill report failed, http %d, error %d, attempt %d of %d, server said: %s",
+   PrintFormat("TIMI_Sentry: fill report failed, http %d, error %d, attempt %d of %d, server said: %s",
                code, GetLastError(), g_qTries[0], InpReportRetries,
                (StringLen(said) > 0 ? said : "(empty)"));
    if(g_qTries[0] == 1)
-      PrintFormat("TIMI_ExitManager2: payload was %s", g_qBody[0]);
+      PrintFormat("TIMI_Sentry: payload was %s", g_qBody[0]);
    if(code == -1)
-      Print("TIMI_ExitManager2: add ", InpReportUrl,
+      Print("TIMI_Sentry: add ", InpReportUrl,
             " under Tools > Options > Expert Advisors > Allow WebRequest.");
    if(g_qTries[0] >= InpReportRetries)
      {
-      Print("TIMI_ExitManager2: giving up on one fill report; it remains in the CSV log.");
+      Print("TIMI_Sentry: giving up on one fill report; it remains in the CSV log.");
       QueueRemoveAt(0);
      }
    QueueSave();
@@ -1419,6 +1674,7 @@ void OnTimer()
       if(!P.seen) continue;
       CSym *S = g_syms[P.si];
       SetMeasuredTarget(P, S);     // phase 1 too: this is where the trade spends its life
+      ScoreCheck(P, S);
       Manage(P, S);
       DoClose(P);
       if(P.running) running++;
@@ -1426,10 +1682,12 @@ void OnTimer()
    //--- 4. one queued fill report
    QueueDrain();
 
-   Comment("TIMI_ExitManager2  ", (g_act ? "acting" : "log only"),
+   Comment("TIMI_Sentry  ", (g_act ? "acting" : "log only"),
            "\nTrades watched: ", ArraySize(g_pos), "   in phase 2: ", running,
            "\nFill reports queued: ", ArraySize(g_qBody),
-           "\nSignal life: ", (StringLen(g_lifeLine) > 0 ? g_lifeLine : "no Boom/Crash trade before hand-off"));
+           "\nSignal life: ", (StringLen(g_lifeLine) > 0 ? g_lifeLine : "no Boom/Crash trade before hand-off"),
+           "\nExit score: ", (StringLen(g_scoreLine) > 0 ? g_scoreLine : "no reading yet"),
+           (InpScoreAct ? "" : " (recording only)"));
   }
 
 //+------------------------------------------------------------------+
