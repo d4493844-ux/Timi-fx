@@ -42,6 +42,7 @@ SPREAD_POINT = 0.001      # Boom 500 point size; the log stores spread in points
 SURVIVE = 0.50            # spent below this; the meaning of "half"
 CLOCK_500_MIN = 8.3       # TIMI's phase-1 clock on Boom 500 SELLs (every open since Dec 18)
 KEEP_R = 0.25             # TIMI keeps a trade past the clock while profit >= 0.25 R
+PATH_R = 0.0              # no-path test: spent when even the best case by the clock is a loss
 AGE_LIMIT_SEC = 1800      # exit manager phase-2 age limit, exposed side, 500 indices
 CHECK_SEC = 5             # the exit manager checks every 5 seconds
 
@@ -60,7 +61,8 @@ def spike_tail(spikes: Sequence[float], cushion: float) -> Tuple[float, float]:
 
 
 def life(profit: float, cushion: float, safe: float, age_s: float, clock_s: float,
-         drift: float, lam: float, spikes: Sequence[float]) -> Dict[str, float]:
+         drift: float, lam: float, spikes: Sequence[float],
+         r_units: float = 0.0, keep_r: float = PATH_R) -> Dict[str, float]:
     """One reading of the calculator.
 
     profit   open profit in price units, at the price the trade would close at
@@ -71,8 +73,15 @@ def life(profit: float, cushion: float, safe: float, age_s: float, clock_s: floa
     drift    grind in the trade's favour between spikes, price units per second
     lam      spikes per second
     spikes   measured spike sizes, price units
+    r_units  the trade's R (initial stop distance); with it, v2.21's no-path test runs:
+             a trade that cannot be back at break-even by TIMI's clock, even with no
+             more spikes, is spent: it can only finish as a loss
     """
-    out = {"pace": 0.0, "half_life_min": float("inf"), "survive": 1.0, "window_s": 0.0}
+    out = {"pace": 0.0, "half_life_min": float("inf"), "survive": 1.0, "window_s": 0.0, "no_path": 0.0}
+    left = clock_s - age_s
+    if r_units > 0 and left > 0 and profit < safe and profit + drift * left < keep_r * r_units:
+        out.update(survive=0.0, no_path=1.0)
+        return out
     if cushion <= 0:
         out.update(survive=0.0, half_life_min=0.0)
         return out
@@ -82,6 +91,11 @@ def life(profit: float, cushion: float, safe: float, age_s: float, clock_s: floa
     rate = lam * pbig                                  # deadly spikes per second
     if rate > 0:
         out["half_life_min"] = math.log(2) / rate / 60.0
+    else:
+        # No measured spike reaches the stop, so nothing can spike it out. pace is
+        # exactly zero here, which would otherwise fall through to the pace test and
+        # close a winning trade. Safety, not exhaustion: hold it.
+        return out
     need = safe - profit
     if need <= 0:
         return out                                     # already safe: nothing to do
@@ -177,7 +191,7 @@ def run_trade(tr: Dict, ix: Boom500, rng: random.Random, use_life: bool) -> Tupl
         if running and s >= AGE_LIMIT_SEC:
             return prof, s, "age"
         if use_life and not running and s % CHECK_SEC == 0:
-            rd = life(prof, stop_u + prof, safe, s, clock, ix.drift, ix.lam, ix.measured)
+            rd = life(prof, stop_u + prof, safe, s, clock, ix.drift, ix.lam, ix.measured, stop_u)
             if spent(rd):
                 return prof, s, "life"
     return p - sp, s, "end"

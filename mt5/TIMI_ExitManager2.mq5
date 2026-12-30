@@ -21,9 +21,25 @@
 //| come, and how big they are. Below 50% the signal is spent and the  |
 //| trade is closed where it stands. Twin: research/analysis_checker/  |
 //| signal_life.py, which also replays the rule on the trade log.      |
+//|                                                                   |
+//| v2.21, from the Dec 27-29 live logs:                              |
+//|  - no path left: a SELL that cannot get back to break-even before |
+//|    TIMI's clock, even with no more spikes, is closed now. It can   |
+//|    only finish as a loss, and waiting only leaves it open to a     |
+//|    second spike (the $27 and $24 losses on Dec 29 were both this). |
+//|  - the grind is Deriv's fair grind (spike rate x average spike),   |
+//|    not the last 10 minutes of ticks, which read near zero once and |
+//|    closed a fresh trade.                                           |
+//|  - Boom 500 buys are closed as soon as they open (you banned them; |
+//|    the server ban is not live yet). Switch: InpBanBoom500Buy.      |
+//|                                                                   |
+//| v2.22: a trade no measured spike can reach is held, not closed.    |
+//|  With the grind now exactly fair, pace is exactly zero when no     |
+//|  spike exceeds the cushion, and that fell through to the pace test |
+//|  and closed winning trades.                                        |
 //+------------------------------------------------------------------+
 #property copyright "Mobtech"
-#property version   "2.20"
+#property version   "2.22"
 #property description "TIMI-FX exit: let winners run, close Boom/Crash trades whose signal life is spent"
 
 #include <Trade\Trade.mqh>
@@ -132,6 +148,8 @@ input int    InpLifeCheckSec     = 5;       // Seconds between readings
 input int    InpLifeMinSpikes    = 20;      // Spikes that must be measured before it acts
 input int    InpLifePaceTicks    = 600;     // Ticks used to measure the grind
 input bool   InpLifeLogCSV       = true;    // Write readings to MQL5\Files\TIMI_SignalLife_log.csv
+input double InpLifePathR        = 0.0;     // No path left when even its best case by the clock is below this many R (0 = break-even)
+input bool   InpBanBoom500Buy    = true;    // Close any Boom 500 BUY as soon as it opens (costs the spread)
 
 //--- Report fills back to the system
 input group "Report fills to Supabase"
@@ -279,7 +297,8 @@ int OnInit()
    if(InpReport && InpReportKey == "")
       Print("TIMI_ExitManager2: WARNING - InpReportKey is empty, so fill reports will be refused. Type the key in the Inputs tab.");
    Print("TIMI_ExitManager2 started. Acting: ", (g_act ? "yes" : "no, log only"),
-         ". Signal life: ", (InpLife ? (InpLifeAct ? "on" : "log only") : "off"));
+         ". Signal life: ", (InpLife ? (InpLifeAct ? "on" : "log only") : "off"),
+         ". Boom 500 buy ban: ", (InpBanBoom500Buy ? "on" : "off"));
    return(INIT_SUCCEEDED);
   }
 
@@ -770,8 +789,13 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    if(S.nSpikes < InpLifeMinSpikes) return false;
    double lam = SpikeRate(S);
    if(lam <= 0) return false;
-   double drift = GrindPace(P, S);
-   if(drift == 0) return false;
+   // Deriv sets the grind so the index is fair: spike rate x average spike. The last
+   // 10 minutes of ticks are logged beside it, but they are too noisy to act on.
+   double meanJ = 0;
+   for(int i = 0; i < S.nSpikes; i++) meanJ += S.spikes[i];
+   meanJ /= S.nSpikes;
+   double drift    = lam * meanJ;
+   double measured = GrindPace(P, S);
 
    double prof    = P.s * (px - P.entry);
    double cushion = (P.slNow > 0 ? P.s * (px - P.slNow) : P.R + prof);
@@ -792,7 +816,19 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    double hl   = (rate > 0 ? MathLog(2.0) / rate / 60.0 : 9999.0);
    double need = safe - prof;
    double window = 0, surv = 1;
-   if(cushion <= 0)   surv = 0;
+   // No path left: even with no more spikes, it cannot be back at break-even by the
+   // clock, where TIMI closes it. It can only finish as a loss, so every second until
+   // then is spike exposure that cannot end in a win.
+   double leftS  = clockS - ageS;
+   bool   noPath = (leftS > 0 && prof + drift * leftS < InpLifePathR * P.R && prof < safe);
+   if(noPath)            surv = 0;
+   else if(cushion <= 0) surv = 0;
+   // Nothing measured can reach the stop, so the trade cannot be spiked out. pace is
+   // exactly zero here (the fair grind net of every spike, and none of them is deadly),
+   // which would otherwise fall through to "pace <= 0" and close a winning trade. With
+   // 20 measured spikes a SELL sitting just short of the hand-off hit this 59% of the
+   // time; at 200 spikes, 0.5%. It is safety, not exhaustion: hold it.
+   else if(rate <= 0)    surv = 1;
    else if(need <= 0) surv = 1;
    else if(pace <= 0) surv = 0;
    else
@@ -812,12 +848,13 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    bool isSpent = (surv * 100.0 < InpLifeSurvivePct);
    double ageMin = ageS / 60.0;
    long   ageWhole = (long)MathFloor(ageMin);
-   string action = (isSpent ? (InpLifeAct && g_act ? "close" : "spent, log only") : "watch");
+   string action = (isSpent ? (noPath ? "no path" : "spent") : "watch");
+   if(isSpent) action += (InpLifeAct && g_act ? ", close" : ", log only");
    // one line a minute while it watches, one line when it is first found spent
    if((isSpent && !P.lifeWarned) || ageWhole != P.lifeLogMin)
      {
       P.lifeLogMin = ageWhole;
-      LifeLog(P, ageMin, prof / P.R, cushion / P.R, need / P.R, pace * 60.0, lam * 60.0, hl, surv, window / 60.0, action);
+      LifeLog(P, ageMin, prof / P.R, cushion / P.R, need / P.R, measured * 60.0, lam * 60.0, hl, surv, window / 60.0, action);
      }
    if(!isSpent) return false;
    if(InpLifeAct)
@@ -825,7 +862,7 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
       PrintFormat("TIMI_ExitManager2: %s #%I64d signal spent at %.1f min: %.0f%% chance to reach safety, half-life %.1f min, profit %.2f R",
                   P.sym, P.ident, ageMin, surv * 100.0, hl, prof / P.R);
       P.lifeWarned = true;
-      RequestClose(P, "signal half-life spent");
+      RequestClose(P, noPath ? "signal spent: no path left" : "signal half-life spent");
       return true;
      }
    if(!P.lifeWarned)
@@ -854,6 +891,14 @@ void OnPosTick(CPos *P, CSym *S, const MqlTick &t, double move, bool isSpike)
    // A spike is an event, not a fade. It knocks the price back and the grind needs time
    // to rebuild, so the stall window restarts rather than counting that as stagnation.
    if(isSpike) P.bestTime = (datetime)(t.time_msc / 1000);
+
+   // Boom 500 buys are banned. Until the server stops sending them, close any that
+   // opens at once: the spread is about $1, against about $11 a buy lost Dec 11-29.
+   if(InpBanBoom500Buy && S.cls == CLS_BOOM && S.spikeN == 500 && P.s > 0 && !P.running)
+     {
+      RequestClose(P, "Boom 500 buy ban");
+      return;
+     }
 
    if(!P.running)
      {

@@ -1977,6 +1977,24 @@ function poissonSpikeProbability(
 }
 
 // ─────────────────────────────────────────────
+// BOOM BUY BAN
+// Decision of 2026-12-27: TIMI does not take BUY on a Boom index.
+// A Boom spikes UP. So on a BUY the spike gaps the trade into profit and
+// the grind between spikes bleeds it; on a SELL the grind earns and the
+// spike gaps through the stop. Banning BUY therefore leaves only the
+// exposed side. That is a deliberate choice, not a measured one.
+// Flip it from bot_config without a redeploy:
+//   update bot_config set boom_ban_buy = false where active = true;
+// Defaults to BANNED when the column is absent or null, so the ban holds
+// even before the column exists.
+function boomBuyBanned(symbol: string, action: string, cfg: unknown): boolean {
+  if (!String(symbol || "").toUpperCase().startsWith("BOOM")) return false;
+  if (String(action || "").toUpperCase() !== "BUY") return false;
+  const v = (cfg as Record<string, unknown> | null | undefined)?.boom_ban_buy;
+  return (v === undefined || v === null) ? true : Boolean(v);
+}
+
+// ─────────────────────────────────────────────
 // TOPOLOGICAL PRE-SPIKE PATTERN DETECTOR
 // (Persistent Homology proxy — no external lib needed)
 // ═══════════════════════════════════════════════════════════
@@ -6294,6 +6312,9 @@ async function handleRequest(req: Request): Promise<Response> {
         mt5Result = "mt5_skipped_duplicate";
         const _ageMins = (Date.now() - new Date(_dailyPendingBySymbol[mt5Sym]).getTime()) / 60000;
         console.log(`⏭️  daily_run MT5 signal skipped — ${mt5Sym} signal is ${_ageMins.toFixed(1)}min old (< ${holdMins}min hold window)`);
+      } else if (boomBuyBanned(mt5Sym, p.action, dcfg)) {
+        mt5Result = "boom_buy_banned";
+        console.log(`\u26d4 daily_run MT5 signal skipped - ${mt5Sym} BUY is banned on Boom (bot_config.boom_ban_buy)`);
       } else {
         const expiresAt = new Date(Date.now() + holdMins * 60 * 1000).toISOString();
         try {
@@ -7607,6 +7628,10 @@ async function handleRequest(req: Request): Promise<Response> {
           if (newsTrade && newsTrade.hasSignal) {
             scanLog.push(`${symbol}: ${newsTrade.reason} — sending to MT5`);
             const mt5Symbol = symbol.replace("frx","");
+            if (boomBuyBanned(mt5Symbol, newsTrade.action, cfg)) {
+              scanLog.push(`${mt5Symbol}: boom_buy_banned — news BUY not sent to MT5`);
+              continue;
+            }
             try {
               await supabase.from("mt5_signals").insert({
                 symbol:     mt5Symbol,
@@ -8055,6 +8080,11 @@ async function handleRequest(req: Request): Promise<Response> {
         // trading because nothing has been measured, not because something has. Turn
         // bot_config.authorise_enforce on once mt5_fills holds ~30 trades per side.
         const _authEnforce = cfg.authorise_enforce === true;
+        if (boomBuyBanned(_mt5Sym, _cand.action, cfg)) {
+          scanLog.push(`${_cand.symbol}: boom_buy_banned — BUY is banned on Boom, signal not sent to the EA`);
+          console.log(`\u26d4 ${_mt5Sym} BUY banned on Boom (bot_config.boom_ban_buy) - not sent to EA`);
+          continue;
+        }
         if (_authz) {
           console.log(`⚖️  ${_mt5Sym} ${_cand.action}: ${_authz.auth.reason} ` +
                       `[${_authz.src}] (cost ${_authz.costR.toFixed(3)}R, posterior ` +

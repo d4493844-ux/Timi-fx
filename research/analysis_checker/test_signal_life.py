@@ -47,6 +47,22 @@ class Calculator(unittest.TestCase):
         self.assertGreater(b["survive"], a["survive"])
 
 
+class NoPath(unittest.TestCase):
+    def test_knocked_back_late_with_no_way_back_to_break_even_is_spent(self):
+        # -0.5 R at minute 5: 3.3 minutes of grind cannot bring it back to break-even
+        r = sl.life(-4.8, 4.8, 6.6, 300, 498, DRIFT, LAM, SPIKES, 9.6)
+        self.assertEqual(r["no_path"], 1.0)
+        self.assertTrue(sl.spent(r))
+
+    def test_fresh_trade_has_a_path(self):
+        r = sl.life(-0.5, 9.1, 6.6, 5, 498, DRIFT, LAM, SPIKES, 9.6)
+        self.assertEqual(r["no_path"], 0.0)
+
+    def test_past_the_clock_the_no_path_test_is_off(self):
+        r = sl.life(3.0, 12.6, 6.6, 520, 498, DRIFT, LAM, SPIKES, 9.6)
+        self.assertEqual(r["no_path"], 0.0)
+
+
 class Replay(unittest.TestCase):
     def test_fair_index_keeps_the_average_and_cuts_losses_past_the_stop(self):
         ix = sl.Boom500(6.1, 11.3)
@@ -65,6 +81,33 @@ class Replay(unittest.TestCase):
             y = sl.run_trade(tr, ix, random.Random(m), True)
             if y[2] != "life":
                 self.assertEqual(x, y)
+
+
+class NothingCanReachIt(unittest.TestCase):
+    """v2.22: when no measured spike reaches the stop, the trade is safe, not spent."""
+
+    def test_a_cushion_past_every_spike_is_held_not_closed(self):
+        # biggest spike in SPIKES is 15.0; a 20-unit cushion is past all of them
+        r = sl.life(10.4, 20.0, 6.6, 120, 498, DRIFT, LAM, SPIKES, 9.6)
+        self.assertEqual(r["survive"], 1.0)
+        self.assertFalse(sl.spent(r))
+
+    def test_the_winning_trade_short_of_the_hand_off_is_held(self):
+        # +6.0 with a 15.6u cushion and no spike that big: v2.21 closed this
+        spikes = [j for j in SPIKES if j <= 15.0]
+        r = sl.life(6.0, 15.6, 6.6, 120, 498, DRIFT, LAM, spikes, 9.6)
+        self.assertEqual(r["survive"], 1.0)
+        self.assertFalse(sl.spent(r))
+
+    def test_one_reachable_spike_brings_the_risk_back(self):
+        r = sl.life(6.0, 15.6, 6.6, 120, 498, DRIFT, LAM, SPIKES + [40.0], 9.6)
+        self.assertLess(r["survive"], 1.0)
+
+    def test_no_path_still_wins_over_safety(self):
+        # deeply down and out of clock: closed even though nothing can reach the stop
+        r = sl.life(-8.0, 40.0, 6.6, 480, 498, DRIFT, LAM, SPIKES, 9.6)
+        self.assertEqual(r["no_path"], 1.0)
+        self.assertTrue(sl.spent(r))
 
 
 if __name__ == "__main__":
