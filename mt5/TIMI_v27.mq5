@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|  TIMI_v26.mq5                                                    |
+//|  TIMI_v27.mq5                                                    |
 //|  Executes signals with hard risk limits and a full audit log.    |
 //|                                                                  |
 //|  WHAT THIS IS FOR                                                |
@@ -21,6 +21,8 @@
 //|  repository, so InpFeedKey is empty here. Type the key into the    |
 //|  Inputs tab once when you attach the EA; MT5 keeps it per chart.   |
 //|                                                                  |
+//|  v27: v26.01 renamed. Same build.                                    |
+//|                                                                      |
 //|  v26.01: the selective take profit sets the filling mode before it   |
 //|  closes, as every other close here does, and no longer switches off  |
 //|  with InpHalfwayLog - they are two features, not one.                |
@@ -86,7 +88,7 @@
 //|  lines. The stop still belongs to TIMI_Exit.                           |
 //+------------------------------------------------------------------+
 #property copyright "TIMI"
-#property version   "26.01"
+#property version   "27.00"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -163,7 +165,7 @@ input double InpSelTPSlipU       = 0.011;  // the line: entry fill movement in p
 //--- Condition log: the three things only this EA can know
 input group              "Condition log"
 input bool   InpCondLog          = true;   // report entry execution to trade_conditions
-input string InpTimiVersion      = "v26";  // version label stamped on every row
+input string InpTimiVersion      = "v27";  // version label stamped on every row
 input string InpSizingRule       = "p90_spike_floor20_cap2.5_minlot50"; // sizing rule in force
 
 CTrade        trade;
@@ -220,26 +222,26 @@ int OnInit()
    StateLoad();          // positions survive a terminal restart; their clocks must too
 
    if(!MQLInfoInteger(MQL_TESTER) && AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL)
-      Print("TIMI_v26: WARNING - this is a REAL account. Stop unless that is deliberate.");
+      Print("TIMI_v27: WARNING - this is a REAL account. Stop unless that is deliberate.");
 
    // Print every clock in play. If the writer ever stamps in the wrong one, this line is
    // where it shows up, instead of appearing as silent staleness.
    long srvOff = (long)TimeTradeServer() - (long)TimeGMT();
    LogLine("init,,,,,,,equity=" + DoubleToString(g_runStart, 2)
            + " server_offset_s=" + IntegerToString((int)srvOff));
-   Print("TIMI_v26 ready. Equity ", g_runStart, ". Dry run: ", InpDryRun,
+   Print("TIMI_v27 ready. Equity ", g_runStart, ". Dry run: ", InpDryRun,
          ". Server clock is ", (srvOff >= 0 ? "+" : ""), srvOff / 3600.0,
          "h from GMT. Signal ages are measured against GMT.");
    if(MathAbs(srvOff) > 14 * 3600)
-      Print("TIMI_v26: WARNING - server offset of ", srvOff / 3600.0,
+      Print("TIMI_v27: WARNING - server offset of ", srvOff / 3600.0,
             "h is not a real timezone. Check this machine's own clock.");
    if(InpUseWeb)
      {
       if(InpFeedKey == "")
-         Print("TIMI_v26: WARNING - InpFeedKey is empty, the feed will answer 401. ",
+         Print("TIMI_v27: WARNING - InpFeedKey is empty, the feed will answer 401. ",
                "Type the key in the Inputs tab.");
       EventSetTimer(InpPollSeconds < 5 ? 5 : InpPollSeconds);
-      Print("TIMI_v26: polling ", InpFeedUrl, " every ",
+      Print("TIMI_v27: polling ", InpFeedUrl, " every ",
             (InpPollSeconds < 5 ? 5 : InpPollSeconds), "s.");
      }
    return(INIT_SUCCEEDED);
@@ -273,14 +275,14 @@ void OnTimer()
          ? "URL NOT WHITELISTED - add " + InpFeedUrl
            + " under Tools, Options, Expert Advisors, Allow WebRequest for listed URL"
          : "WebRequest error " + IntegerToString(e);
-      Print("TIMI_v26 FEED: ", why);
+      Print("TIMI_v27 FEED: ", why);
       LogLine("feed,,,,,,,webrequest_error_" + IntegerToString(e)
               + (e == 4014 ? "_URL_NOT_WHITELISTED" : ""));
       return;
      }
    if(code == 401)
      {
-      Print("TIMI_v26 FEED: 401 unauthorized - InpFeedKey does not match the ",
+      Print("TIMI_v27 FEED: 401 unauthorized - InpFeedKey does not match the ",
             "TIMI_TRADE_KEY secret on the function. Key length here: ",
             StringLen(InpFeedKey));
       LogLine("feed,,,,,,,http_401_key_mismatch");
@@ -288,7 +290,7 @@ void OnTimer()
      }
    if(code != 200)
      {
-      Print("TIMI_v26 FEED: HTTP ", code, " from ", InpFeedUrl);
+      Print("TIMI_v27 FEED: HTTP ", code, " from ", InpFeedUrl);
       LogLine("feed,,,,,,,http_" + IntegerToString(code));
       return;
      }
@@ -303,9 +305,9 @@ void OnTimer()
    int live = 0;
    for(int k = 0; k < n; k++) if(StringLen(rows[k]) >= 5) live++;
    if(live == 0)
-      Print("TIMI_v26 FEED: ok, no pending signals");
+      Print("TIMI_v27 FEED: ok, no pending signals");
    else
-      Print("TIMI_v26 FEED: ", live, " signal(s) received");
+      Print("TIMI_v27 FEED: ", live, " signal(s) received");
    for(int i = 0; i < n; i++)
      {
       if(StringLen(rows[i]) < 5) continue;
@@ -335,7 +337,7 @@ void OnTimer()
       // the genuinely invalid cases and fall back to full size, capped.
       if(rkM == 0.0)
         {
-         Print("TIMI_v26: ", sym2, " ", side, " skipped - server authorised size 0");
+         Print("TIMI_v27: ", sym2, " ", side, " skipped - server authorised size 0");
          char p0[], o0[]; string h0;
          WebRequest("POST", InpFeedUrl + "?action=consume&id=" + id, hdr, 10000, p0, o0, h0);
          continue;
@@ -347,11 +349,11 @@ void OnTimer()
          // Deliberately NOT consumed: if that position closes inside this signal's
          // window the signal can still be taken. It does expire if it does not, which
          // is why these show up as 'expired' server side rather than 'consumed'.
-         Print("TIMI_v26: ", sym2, " ", side, " skipped, a position is already open");
+         Print("TIMI_v27: ", sym2, " ", side, " skipped, a position is already open");
          LogLine("skip_same_symbol," + sym2 + "," + side + ",,,,,id=" + id);
          continue;
         }
-      Print("TIMI_v26: acting on ", sym2, " ", side,
+      Print("TIMI_v27: acting on ", sym2, " ", side,
             " sl_pct=", DoubleToString(slP, 5), " tp_pct=", DoubleToString(tpP, 5),
             " | be=", DoubleToString(beR, 2), "R trail=", DoubleToString(trR, 2),
             "R gap=", DoubleToString(gpR, 2), "R max=", DoubleToString(mxM, 1), "min size=",
@@ -450,7 +452,7 @@ bool RiskOK()
 
    if(g_runStart > 0 && (g_runStart - eq) / g_runStart * 100.0 >= InpMaxTotalLossPct)
      {
-      Print("TIMI_v26 HALTED: total loss cap ", InpMaxTotalLossPct, "% reached.");
+      Print("TIMI_v27 HALTED: total loss cap ", InpMaxTotalLossPct, "% reached.");
       LogLine("halt,,,,,,,total_loss_cap");
       g_halted = true;
       return false;
@@ -550,7 +552,7 @@ void TryTrade(string s, ENUM_ORDER_TYPE type)
    double lots = LotsFor(s, stopPts);
    if(lots <= 0)
      {
-      Print("TIMI_v26: ", s, " refused - ",
+      Print("TIMI_v27: ", s, " refused - ",
             (g_skipWhy == "" ? "lot sizing returned 0" : g_skipWhy));
       LogLine("refuse," + s + ",,,,,,"
               + (g_skipWhy == "" ? "lot_sizing_zero" : g_skipWhy));
@@ -575,8 +577,8 @@ void TryTrade(string s, ENUM_ORDER_TYPE type)
    if(InpDryRun) { LogLine("dryrun," + row + ",would_place"); return; }
 
    trade.SetTypeFillingBySymbol(s);
-   bool ok = (type == ORDER_TYPE_BUY) ? trade.Buy(lots, s, 0.0, sl, tp, "TIMI_v26")
-                                      : trade.Sell(lots, s, 0.0, sl, tp, "TIMI_v26");
+   bool ok = (type == ORDER_TYPE_BUY) ? trade.Buy(lots, s, 0.0, sl, tp, "TIMI_v27")
+                                      : trade.Sell(lots, s, 0.0, sl, tp, "TIMI_v27");
    if(ok)
      {
       // Record only the phase-1 clock. R, entry and best price are TIMI_Exit's
@@ -691,10 +693,10 @@ void ReportEntry(string s, string side, long ident, double asked, double got, do
      {
       string said = (ArraySize(res) > 0) ? CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8) : "";
       StringReplace(said, "\n", " ");
-      PrintFormat("TIMI_v26: entry report failed, http %d, error %d, server said: %s",
+      PrintFormat("TIMI_v27: entry report failed, http %d, error %d, server said: %s",
                   code, GetLastError(), (StringLen(said) > 0 ? said : "(empty)"));
       if(code == -1)
-         Print("TIMI_v26: add ", InpFeedUrl,
+         Print("TIMI_v27: add ", InpFeedUrl,
                " under Tools > Options > Expert Advisors > Allow WebRequest.");
      }
   }
@@ -1074,7 +1076,7 @@ void StateLoad()
       loaded++;
      }
    FileClose(h);
-   if(loaded > 0) Print("TIMI_v26: recovered phase-1 clocks for ", loaded, " open position(s).");
+   if(loaded > 0) Print("TIMI_v27: recovered phase-1 clocks for ", loaded, " open position(s).");
   }
 
 //+------------------------------------------------------------------+
