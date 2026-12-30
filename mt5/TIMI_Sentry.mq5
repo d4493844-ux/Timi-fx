@@ -79,7 +79,7 @@
 input group "Which positions to manage"
 input long   InpMagic            = 110011;  // Magic number of TIMI trades (-1 = EVERY position, manual trades included)
 input string InpSymbols          = "";      // Only these symbols, comma separated (empty = all)
-input bool   InpDemoOnly         = true;    // Act only on a demo account (set false after the demo run)
+input bool   InpDemoOnly         = false;   // Act only on a demo account. FALSE so it manages real trades too
 input bool   InpDryRun           = false;   // Only log what it would do, change nothing
 input int    InpTimerMs          = 250;     // How often it checks, in milliseconds
 
