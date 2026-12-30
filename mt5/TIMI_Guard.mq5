@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//| TIMI_Sentry.mq5                                              |
+//| TIMI_Guard.mq5                                              |
 //| Family H exit for TIMI-FX (doc sections H3, H4, H7)               |
 //|                                                                   |
 //| Runs on one chart beside the TIMI EA. It leaves every trade alone |
@@ -37,6 +37,10 @@
 //|  With the grind now exactly fair, pace is exactly zero when no     |
 //|  spike exceeds the cushion, and that fell through to the pace test |
 //|  and closed winning trades.                                        |
+//|                                                                   |
+//| Renamed ExitManager2 -> Sentry -> Guard. The Guard rename is what  |
+//| makes InpDemoOnly=false take: MT5 keeps saved inputs per EA name,  |
+//| so Sentry kept the old true. Same EA, new name only.               |
 //|                                                                   |
 //| Renamed from TIMI_ExitManager2 at v2.23. Same EA, new name, so MT5 |
 //| treats it as a new expert: the inputs on its chart start at these  |
@@ -324,7 +328,7 @@ int OnInit()
    if(InpDemoOnly && AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
      {
       g_act = false;
-      Print("TIMI_Sentry: this is not a demo account and InpDemoOnly is true, so it will only log.");
+      Print("TIMI_Guard: this is not a demo account and InpDemoOnly is true, so it will only log.");
      }
    if(StringLen(InpSymbols) > 0)
      {
@@ -339,8 +343,8 @@ int OnInit()
    QueueLoad();
    EventSetMillisecondTimer(MathMax(50, InpTimerMs));
    if(InpReport && InpReportKey == "")
-      Print("TIMI_Sentry: WARNING - InpReportKey is empty, so fill reports will be refused. Type the key in the Inputs tab.");
-   Print("TIMI_Sentry started. Acting: ", (g_act ? "yes" : "no, log only"),
+      Print("TIMI_Guard: WARNING - InpReportKey is empty, so fill reports will be refused. Type the key in the Inputs tab.");
+   Print("TIMI_Guard started. Acting: ", (g_act ? "yes" : "no, log only"),
          ". Signal life: ", (InpLife ? (InpLifeAct ? "on" : "log only") : "off"),
          ". Boom 500 buy ban: ", (InpBanBoom500Buy ? "on" : "off"),
          ". Exit score: ", (InpScore ? (InpScoreAct ? "acting" : "recording only") : "off"));
@@ -587,7 +591,7 @@ int SymIndex(string sym)
    int k = ArraySize(g_syms);
    ArrayResize(g_syms, k + 1);
    g_syms[k] = S;
-   Print("TIMI_Sentry: managing ", sym, " as ", ClsName(S.cls));
+   Print("TIMI_Guard: managing ", sym, " as ", ClsName(S.cls));
    return k;
   }
 
@@ -710,7 +714,7 @@ CPos *NewPos(ulong ticket, int si)
         {
          double a = ATRNow(S);
          if(a > 0) P.gapG = (S.gapG > 0 ? S.gapG : InpGapFallbackATR * a);
-         PrintFormat("TIMI_Sentry: #%I64d recovered without a stored gap, re-measured G=%s",
+         PrintFormat("TIMI_Guard: #%I64d recovered without a stored gap, re-measured G=%s",
                      P.ident, DoubleToString(P.gapG, 5));
         }
      }
@@ -751,7 +755,7 @@ void Activate(CPos *P, CSym *S, const MqlTick &t, double cost)
    GlobalVariableSet(GV("C1", P.ident), P.c1);
    GlobalVariableSet(GV("C2", P.ident), P.c2);
    GlobalVariableSet(GV("BT", P.ident), (double)P.bestTime);
-   PrintFormat("TIMI_Sentry: phase 2 on %s %s #%I64d, R=%s, C1=%s, C2=%s, ATR=%s%s",
+   PrintFormat("TIMI_Guard: phase 2 on %s %s #%I64d, R=%s, C1=%s, C2=%s, ATR=%s%s",
                P.sym, (P.s > 0 ? "BUY" : "SELL"), P.ident,
                DoubleToString(P.R, 5), DoubleToString(P.c1, 5), DoubleToString(P.c2, 5),
                DoubleToString(P.atrAct, 5),
@@ -904,7 +908,7 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    if(!isSpent) return false;
    if(InpLifeAct)
      {
-      PrintFormat("TIMI_Sentry: %s #%I64d signal spent at %.1f min: %.0f%% chance to reach safety, half-life %.1f min, profit %.2f R",
+      PrintFormat("TIMI_Guard: %s #%I64d signal spent at %.1f min: %.0f%% chance to reach safety, half-life %.1f min, profit %.2f R",
                   P.sym, P.ident, ageMin, surv * 100.0, hl, prof / P.R);
       P.lifeWarned = true;
       RequestClose(P, noPath ? "signal spent: no path left" : "signal half-life spent");
@@ -913,7 +917,7 @@ bool LifeCheck(CPos *P, CSym *S, const MqlTick &t, double px, double safe)
    if(!P.lifeWarned)
      {
       P.lifeWarned = true;
-      PrintFormat("TIMI_Sentry: %s #%I64d signal spent at %.1f min (log only): %.0f%% chance to reach safety",
+      PrintFormat("TIMI_Guard: %s #%I64d signal spent at %.1f min (log only): %.0f%% chance to reach safety",
                   P.sym, P.ident, ageMin, surv * 100.0);
      }
    return false;
@@ -1122,7 +1126,7 @@ void ScoreCheck(CPos *P, CSym *S)
    if(closeNow && !P.scoreFlagged)
      {
       P.scoreFlagged = true;
-      PrintFormat("TIMI_Sentry: %s #%I64d exit score %.2f at %.1f min (%s)", P.sym, P.ident, score, ageMin,
+      PrintFormat("TIMI_Guard: %s #%I64d exit score %.2f at %.1f min (%s)", P.sym, P.ident, score, ageMin,
                   (InpScoreAct ? "closing" : "record only"));
      }
    if(closeNow && InpScoreAct) RequestClose(P, "exit score");
@@ -1191,7 +1195,7 @@ void OnPosTick(CPos *P, CSym *S, const MqlTick &t, double move, bool isSpike)
          if(!P.p1Warned)
            {
             P.p1Warned = true;
-            PrintFormat("TIMI_Sentry: %s #%I64d past the %d-minute phase-1 cap with %s of %s to C1 (log only)",
+            PrintFormat("TIMI_Guard: %s #%I64d past the %d-minute phase-1 cap with %s of %s to C1 (log only)",
                         P.sym, P.ident, InpBCPhase1MaxMin,
                         DoubleToString(P.s * (px - P.entry), 5), DoubleToString(A, 5));
            }
@@ -1382,7 +1386,7 @@ void Manage(CPos *P, CSym *S)
    P.lastModify = TimeCurrent();
    if(!g_act)
      {
-      PrintFormat("TIMI_Sentry (log only): would set %s #%I64d stop %s, TP %s",
+      PrintFormat("TIMI_Guard (log only): would set %s #%I64d stop %s, TP %s",
                   P.sym, P.ident, DoubleToString(newSL, digits), DoubleToString(newTP, digits));
       if(better) P.lastStop = newSL;
       return;
@@ -1394,7 +1398,7 @@ void Manage(CPos *P, CSym *S)
       GlobalVariableSet(GV("B", P.ident), P.best);
      }
    else
-      PrintFormat("TIMI_Sentry: stop change on #%I64d failed, retcode %d", P.ident, g_trade.ResultRetcode());
+      PrintFormat("TIMI_Guard: stop change on #%I64d failed, retcode %d", P.ident, g_trade.ResultRetcode());
   }
 
 void DoClose(CPos *P)
@@ -1402,18 +1406,18 @@ void DoClose(CPos *P)
    if(!P.closeReq || P.closeSent) return;
    if(!g_act)
      {
-      PrintFormat("TIMI_Sentry (log only): would close %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
+      PrintFormat("TIMI_Guard (log only): would close %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
       P.closeSent = true;
       return;
      }
    if(g_trade.PositionClose(P.ticket, InpSlippagePoints))
      {
       P.closeSent = true;
-      PrintFormat("TIMI_Sentry: closed %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
+      PrintFormat("TIMI_Guard: closed %s #%I64d (%s)", P.sym, P.ident, P.closeWhy);
      }
    else
      {
-      PrintFormat("TIMI_Sentry: close of #%I64d failed, retcode %d, will retry", P.ident, g_trade.ResultRetcode());
+      PrintFormat("TIMI_Guard: close of #%I64d failed, retcode %d, will retry", P.ident, g_trade.ResultRetcode());
       P.closeReq = true;
      }
   }
@@ -1469,7 +1473,7 @@ void SetMeasuredTarget(CPos *P, CSym *S)
    if(!g_act)
      {
       P.tpSet = true;
-      PrintFormat("TIMI_Sentry (log only): would pull %s #%I64d target from %s to %s (avg jump %s over %d measured)",
+      PrintFormat("TIMI_Guard (log only): would pull %s #%I64d target from %s to %s (avg jump %s over %d measured)",
                   P.sym, P.ident, DoubleToString(curTP, digits), DoubleToString(want, digits),
                   DoubleToString(S.gapMean, 5), S.nSpikes);
       return;
@@ -1477,12 +1481,12 @@ void SetMeasuredTarget(CPos *P, CSym *S)
    if(g_trade.PositionModify(P.ticket, curSL, want))
      {
       P.tpSet = true;
-      PrintFormat("TIMI_Sentry: %s #%I64d target %s -> %s, one average jump of %s measured over %d jumps",
+      PrintFormat("TIMI_Guard: %s #%I64d target %s -> %s, one average jump of %s measured over %d jumps",
                   P.sym, P.ident, DoubleToString(curTP, digits), DoubleToString(want, digits),
                   DoubleToString(S.gapMean, 5), S.nSpikes);
      }
    else
-      PrintFormat("TIMI_Sentry: target change on #%I64d failed, retcode %d",
+      PrintFormat("TIMI_Guard: target change on #%I64d failed, retcode %d",
                   P.ident, g_trade.ResultRetcode());
   }
 
@@ -1540,7 +1544,7 @@ void QueueLoad()
       if(StringLen(line) > 10) { QueuePush(line); n++; }
      }
    FileClose(h);
-   if(n > 0) Print("TIMI_Sentry: ", n, " unsent fill report(s) recovered.");
+   if(n > 0) Print("TIMI_Guard: ", n, " unsent fill report(s) recovered.");
   }
 
 // One send per timer pass. A fill that cannot be delivered is not lost: the CSV log
@@ -1551,7 +1555,7 @@ void QueueDrain()
    if(StringLen(InpReportKey) == 0)
      {
       static bool warned = false;
-      if(!warned) { Print("TIMI_Sentry: InpReportKey is empty, fill reports are queued but not sent."); warned = true; }
+      if(!warned) { Print("TIMI_Guard: InpReportKey is empty, fill reports are queued but not sent."); warned = true; }
       return;
      }
    char post[], res[];
@@ -1577,17 +1581,17 @@ void QueueDrain()
    // field it objected to, which is the difference between a five-minute fix and an hour.
    string said = (ArraySize(res) > 0) ? CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8) : "";
    StringReplace(said, "\n", " ");
-   PrintFormat("TIMI_Sentry: fill report failed, http %d, error %d, attempt %d of %d, server said: %s",
+   PrintFormat("TIMI_Guard: fill report failed, http %d, error %d, attempt %d of %d, server said: %s",
                code, GetLastError(), g_qTries[0], InpReportRetries,
                (StringLen(said) > 0 ? said : "(empty)"));
    if(g_qTries[0] == 1)
-      PrintFormat("TIMI_Sentry: payload was %s", g_qBody[0]);
+      PrintFormat("TIMI_Guard: payload was %s", g_qBody[0]);
    if(code == -1)
-      Print("TIMI_Sentry: add ", InpReportUrl,
+      Print("TIMI_Guard: add ", InpReportUrl,
             " under Tools > Options > Expert Advisors > Allow WebRequest.");
    if(g_qTries[0] >= InpReportRetries)
      {
-      Print("TIMI_Sentry: giving up on one fill report; it remains in the CSV log.");
+      Print("TIMI_Guard: giving up on one fill report; it remains in the CSV log.");
       QueueRemoveAt(0);
      }
    QueueSave();
@@ -1682,7 +1686,7 @@ void OnTimer()
    //--- 4. one queued fill report
    QueueDrain();
 
-   Comment("TIMI_Sentry  ", (g_act ? "acting" : "log only"),
+   Comment("TIMI_Guard  ", (g_act ? "acting" : "log only"),
            "\nTrades watched: ", ArraySize(g_pos), "   in phase 2: ", running,
            "\nFill reports queued: ", ArraySize(g_qBody),
            "\nSignal life: ", (StringLen(g_lifeLine) > 0 ? g_lifeLine : "no Boom/Crash trade before hand-off"),
